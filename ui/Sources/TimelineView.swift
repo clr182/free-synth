@@ -495,9 +495,9 @@ private struct NotesHeader: View {
     @ObservedObject var track: Track
     let keys: ClosedRange<Int>
 
-    private var selected: Note? {
-        guard let selection = model.selectedNote, selection.trackID == track.id else { return nil }
-        return track.notes.first { $0.id == selection.noteID }
+    private var selected: [Note] {
+        guard let selection = model.selectedNotes, selection.trackID == track.id else { return [] }
+        return track.notes.filter { selection.noteIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -537,16 +537,19 @@ private struct NotesHeader: View {
                     }
                 }
 
-                if let note = selected {
+                let chosen = selected
+                if let first = chosen.first {
+                    let ids = Set(chosen.map(\.id))
                     Divider()
-                    Text("\(Note.name(of: note.pitch)), velocity \(note.velocity)")
+                    Text(chosen.count == 1 ? "\(Note.name(of: first.pitch)), velocity \(first.velocity)"
+                                           : "\(chosen.count) notes selected")
                         .font(.caption)
                         .monospacedDigit()
                     Slider(
                         value: Binding(
-                            get: { Double(note.velocity) },
+                            get: { Double(first.velocity) },
                             set: { value in
-                                model.updateNote(note.id, in: track) { $0.velocity = Int(value.rounded()) }
+                                model.updateNotes(ids, in: track) { $0.velocity = Int(value.rounded()) }
                             }),
                         in: 1...127,
                         onEditingChanged: { editing in
@@ -554,11 +557,12 @@ private struct NotesHeader: View {
                         }
                     )
                     .controlSize(.mini)
-                    .help("Velocity: how hard the key is struck")
+                    .help(chosen.count == 1 ? "Velocity: how hard the key is struck"
+                                            : "Velocity: sets how hard every selected key is struck")
                     .accessibilityLabel("Velocity")
-                    Button("Delete Note", action: model.deleteSelectedNote)
+                    Button(chosen.count == 1 ? "Delete Note" : "Delete Notes", action: model.deleteSelectedNotes)
                         .controlSize(.small)
-                        .help("Delete the selected note (Delete)")
+                        .help("Delete the selected notes (Delete)")
                 }
                 Spacer(minLength: 0)
             }
@@ -600,8 +604,18 @@ private struct Keyboard: View {
     }
 }
 
-/// The notes of one track against time. Drag a note to move it, drag its
-/// right end to change its length, and double-click empty space to add one.
+/// Which modifier keys are held down. Replaced in tests, which can't hold a real key.
+enum Modifiers {
+    static var current: () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags }
+}
+
+/// The notes of one clip against time.
+///
+/// Click a note to select it. Command-click or Shift-click adds a note to
+/// the selection or takes it out, and a drag across empty space selects
+/// every note the box touches. Dragging a selected note moves all the
+/// selected notes, dragging its right end changes their length, and a
+/// double-click on empty space adds a note.
 private struct PianoRoll: View {
     @EnvironmentObject private var model: RecorderModel
     @ObservedObject var track: Track
@@ -610,16 +624,29 @@ private struct PianoRoll: View {
     let width: CGFloat
 
     private struct Edit {
-        var original: Note?
+        /// The note under the pointer, and every selected note, as they were when the drag began.
+        /// Nil for a drag that began on empty space, which draws a selection box.
+        var grabbed: Note?
+        var originals: [Note] = []
         var resizing = false
         var auditioned = -1
         var changed = false
+        /// What a press that never becomes a drag does to the selection.
+        var deselectOnClick = false   // a modifier was held on a note that was already selected
+        var collapseOnClick = false   // no modifier, on one of several selected notes
+        /// For a selection box: the notes that stay selected whatever the box touches.
+        var kept: Set<UUID> = []
     }
     @State private var edit: Edit?
+    @State private var box: CGRect?
+    /// When and where the last click on empty space landed. Double-clicks are
+    /// told apart here, not by a second gesture, because a double-click
+    /// gesture would swallow the second of two quick clicks on different notes.
+    @State private var lastClick: (time: TimeInterval, point: CGPoint)?
 
     private var editable: Bool { model.phase == .idle && !track.isRecording }
-    private var selectedID: UUID? {
-        model.selectedNote?.trackID == track.id ? model.selectedNote?.noteID : nil
+    private var selectedIDs: Set<UUID> {
+        model.selectedNotes?.trackID == track.id ? model.selectedNotes?.noteIDs ?? [] : []
     }
 
     var body: some View {
@@ -627,7 +654,7 @@ private struct PianoRoll: View {
         LazyHStack(spacing: 0) {
             ForEach(0..<tiles, id: \.self) { index in
                 let start = CGFloat(index) * Layout.tileWidth
-                RollTile(notes: track.notes, selected: selectedID, keys: keys, pps: pps,
+                RollTile(notes: track.notes, selected: selectedIDs, keys: keys, pps: pps,
                          startX: start, trackOffset: track.offset, trackLength: track.duration,
                          stale: track.notesStale,
                          gridSeconds: model.gridSeconds, stepsPerBeat: model.grid.stepsPerBeat ?? 1)
@@ -635,15 +662,19 @@ private struct PianoRoll: View {
             }
         }
         .frame(width: width, height: Layout.rollHeight(keys), alignment: .leading)
+        .overlay(alignment: .topLeading) {
+            if let box {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.12))
+                    .overlay(Rectangle().strokeBorder(Color.accentColor.opacity(0.8), lineWidth: 1))
+                    .frame(width: box.width, height: box.height)
+                    .offset(x: box.minX, y: box.minY)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .gesture(editing, including: editable ? .all : .none)
-        .simultaneousGesture(
-            SpatialTapGesture(count: 2).onEnded { tap in
-                guard hit(tap.location) == nil else { return }
-                model.addNote(to: track, pitch: pitch(at: tap.location.y), at: time(at: tap.location.x),
-                              free: NSEvent.modifierFlags.contains(.command))
-            },
-            including: editable ? .all : .none)
+        .help("Command-click notes to select several, or drag across empty space to box them")
         .accessibilityElement()
         .accessibilityLabel("Piano roll of \(track.name), \(track.notes.count) notes")
     }
@@ -654,12 +685,19 @@ private struct PianoRoll: View {
         min(keys.upperBound, max(keys.lowerBound, keys.upperBound - Int(y / Layout.rowHeight)))
     }
 
+    /// Where a note is drawn.
+    private func frame(of note: Note) -> CGRect {
+        CGRect(x: CGFloat((note.start + track.offset) * pps),
+               y: CGFloat(keys.upperBound - note.pitch) * Layout.rowHeight,
+               width: max(3, CGFloat(note.duration * pps)), height: Layout.rowHeight)
+    }
+
     /// The note under a point, and whether the point is on its right-hand end.
     private func hit(_ point: CGPoint) -> (note: Note, onEnd: Bool)? {
         let key = keys.upperBound - Int(point.y / Layout.rowHeight)
         for note in track.notes.reversed() where note.pitch == key {
-            let left = CGFloat((note.start + track.offset) * pps)
-            let right = left + max(3, CGFloat(note.duration * pps))
+            let left = frame(of: note).minX
+            let right = frame(of: note).maxX
             if point.x >= left - 1, point.x <= right + 1 {
                 // The right-hand end is a handle for the note's length: about
                 // a third of a short note, and never more than 6 points.
@@ -671,51 +709,115 @@ private struct PianoRoll: View {
         return nil
     }
 
+    /// Decides what a press is for, from what is under it and which keys are held.
+    private func begin(at point: CGPoint) -> Edit {
+        let flags = Modifiers.current()
+        let adding = flags.contains(.command) || flags.contains(.shift)
+        guard let found = hit(point) else {
+            // Empty space: a selection box, or just a click that clears the selection.
+            if !adding { model.selectNotes([], in: track) }
+            return Edit(kept: adding ? selectedIDs : [])
+        }
+        var ids = selectedIDs
+        let wasSelected = ids.contains(found.note.id)
+        if !wasSelected {
+            ids = adding ? ids.union([found.note.id]) : [found.note.id]
+            model.selectNotes(ids, in: track)
+        }
+        model.audition(found.note)
+        return Edit(grabbed: found.note, originals: track.notes.filter { ids.contains($0.id) },
+                    resizing: found.onEnd, auditioned: found.note.pitch,
+                    deselectOnClick: wasSelected && adding,
+                    collapseOnClick: wasSelected && !adding && ids.count > 1)
+    }
+
     private var editing: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { drag in
-                if edit == nil {
-                    if let found = hit(drag.startLocation) {
-                        edit = Edit(original: found.note, resizing: found.onEnd, auditioned: found.note.pitch)
-                        model.selectedNote = NoteSelection(trackID: track.id, noteID: found.note.id)
-                        model.audition(found.note)
-                    } else {
-                        edit = Edit()
-                        if model.selectedNote != nil { model.selectedNote = nil }
-                    }
-                }
-                guard var current = edit, let original = current.original else { return }
-                // A click that barely moves is a selection, not an edit.
+                if edit == nil { edit = begin(at: drag.startLocation) }
+                guard var current = edit else { return }
+                // A press that barely moves is a click, not a drag.
                 guard current.changed || abs(drag.translation.width) > 2 || abs(drag.translation.height) > 2 else { return }
                 current.changed = true
 
+                guard let grabbed = current.grabbed else {
+                    // A selection box: every note it touches, plus any that were being kept.
+                    let rect = CGRect(x: min(drag.startLocation.x, drag.location.x),
+                                      y: min(drag.startLocation.y, drag.location.y),
+                                      width: abs(drag.translation.width), height: abs(drag.translation.height))
+                        .intersection(CGRect(x: 0, y: 0, width: width, height: Layout.rollHeight(keys)))
+                    box = rect
+                    var ids = current.kept
+                    for note in track.notes where frame(of: note).intersects(rect) { ids.insert(note.id) }
+                    model.selectNotes(ids, in: track)
+                    edit = current
+                    return
+                }
+
+                let originals = current.originals
+                let ids = Set(originals.map(\.id))
                 let seconds = Double(drag.translation.width) / pps
                 // Notes snap to the grid; holding Command places them freely.
-                let free = NSEvent.modifierFlags.contains(.command)
+                // The note under the pointer snaps, and the others keep their distance from it.
+                let free = Modifiers.current().contains(.command)
                 if current.resizing {
-                    let end = model.snap(original.end + seconds, in: track, free: free)
+                    let change = model.snap(grabbed.end + seconds, in: track, free: free) - grabbed.end
                     let shortest = free ? 0.02 : (model.gridSeconds ?? 0.02)
-                    model.updateNote(original.id, in: track) { $0.duration = max(shortest, end - original.start) }
+                    let lengths = Dictionary(uniqueKeysWithValues: originals.map { ($0.id, max(shortest, $0.duration + change)) })
+                    model.updateNotes(ids, in: track) { $0.duration = lengths[$0.id] ?? $0.duration }
                 } else {
+                    // Stop when any of the notes reaches the top or bottom key, or the clip's start.
                     let rows = Int((drag.translation.height / Layout.rowHeight).rounded())
-                    let pitch = min(keys.upperBound, max(keys.lowerBound, original.pitch - rows))
-                    let start = model.snap(original.start + seconds, in: track, free: free)
-                    model.updateNote(original.id, in: track) {
-                        $0.start = start
-                        $0.pitch = pitch
+                    let highest = originals.map(\.pitch).max() ?? grabbed.pitch
+                    let lowest = originals.map(\.pitch).min() ?? grabbed.pitch
+                    let up = min(keys.upperBound - highest, max(keys.lowerBound - lowest, -rows))
+                    let earliest = originals.map(\.start).min() ?? 0
+                    let along = max(-earliest, model.snap(grabbed.start + seconds, in: track, free: free) - grabbed.start)
+                    let placed = Dictionary(uniqueKeysWithValues: originals.map {
+                        ($0.id, (start: $0.start + along, pitch: $0.pitch + up))
+                    })
+                    model.updateNotes(ids, in: track) { note in
+                        guard let place = placed[note.id] else { return }
+                        note.start = place.start
+                        note.pitch = place.pitch
                     }
-                    if pitch != current.auditioned {
-                        current.auditioned = pitch
-                        var heard = original
-                        heard.pitch = pitch
+                    if grabbed.pitch + up != current.auditioned {
+                        current.auditioned = grabbed.pitch + up
+                        var heard = grabbed
+                        heard.pitch = grabbed.pitch + up
                         model.audition(heard)
                     }
                 }
                 edit = current
             }
-            .onEnded { _ in
-                if edit?.changed == true { model.notesEdited(track) }
+            .onEnded { drag in
+                if let current = edit {
+                    if current.changed {
+                        if current.grabbed != nil { model.notesEdited(track) }
+                        lastClick = nil
+                    } else if let grabbed = current.grabbed {
+                        if current.deselectOnClick {
+                            model.selectNotes(selectedIDs.subtracting([grabbed.id]), in: track)
+                        } else if current.collapseOnClick {
+                            model.selectNotes([grabbed.id], in: track)
+                        }
+                        lastClick = nil
+                    } else {
+                        // A click on empty space; a second one in the same spot adds a note there.
+                        let point = drag.startLocation
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if let last = lastClick, now - last.time <= NSEvent.doubleClickInterval,
+                           abs(last.point.x - point.x) <= 4, abs(last.point.y - point.y) <= 4 {
+                            model.addNote(to: track, pitch: pitch(at: point.y), at: time(at: point.x),
+                                          free: Modifiers.current().contains(.command))
+                            lastClick = nil
+                        } else {
+                            lastClick = (now, point)
+                        }
+                    }
+                }
                 edit = nil
+                box = nil
             }
     }
 }
@@ -723,7 +825,7 @@ private struct PianoRoll: View {
 /// A slice of a piano roll: the rows, then the notes that fall in this slice.
 private struct RollTile: View {
     let notes: [Note]
-    let selected: UUID?
+    let selected: Set<UUID>
     let keys: ClosedRange<Int>
     let pps: Double
     let startX: CGFloat
@@ -801,7 +903,7 @@ private struct RollTile: View {
                                cornerRadius: 2)
                 // Harder-struck notes are drawn more solid.
                 context.fill(bar, with: .color(color.opacity(0.4 + 0.6 * Double(note.velocity) / 127)))
-                if note.id == selected {
+                if selected.contains(note.id) {
                     context.stroke(bar, with: .color(.primary), lineWidth: 1.5)
                 }
             }

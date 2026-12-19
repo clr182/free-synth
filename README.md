@@ -81,6 +81,7 @@ If the synth sends MIDI over USB, the app records the keys you play along with t
 | Move a note in time or to another key | Drag it |
 | Make a note longer or shorter | Drag its right-hand end |
 | Add a note | Double-click empty space |
+| Select several notes | Command-click them, or drag a box around them. They then move, resize and delete together. |
 | Delete a note | Click it, then press Delete |
 | Change how hard a note is struck | Click it, then use the velocity slider |
 
