@@ -27,6 +27,40 @@ struct FMRecorderApp: App {
                 Divider()
                 Button("Show Session in Finder", action: model.revealSession)
             }
+            // Cut, copy and paste act on clips, except while a name or the
+            // tempo is being typed, when they go to the text field as usual.
+            CommandGroup(replacing: .pasteboard) {
+                Button("Cut") {
+                    if model.isEditingText { sendToText(#selector(NSText.cut(_:))) } else { model.cut() }
+                }
+                .keyboardShortcut("x")
+                .disabled(!model.isEditingText && !model.canCopy)
+                Button("Copy") {
+                    if model.isEditingText { sendToText(#selector(NSText.copy(_:))) } else { model.copy() }
+                }
+                .keyboardShortcut("c")
+                .disabled(!model.isEditingText && !model.canCopy)
+                Button("Paste") {
+                    if model.isEditingText { sendToText(#selector(NSText.paste(_:))) } else { model.paste() }
+                }
+                .keyboardShortcut("v")
+                .disabled(!model.isEditingText && !model.canPaste)
+                Button("Delete", action: model.deleteSelection)
+                    .disabled(model.isEditingText || !model.canDelete)
+                Button("Select All") {
+                    if model.isEditingText { sendToText(#selector(NSText.selectAll(_:))) } else { model.selectAll() }
+                }
+                .keyboardShortcut("a")
+                .disabled(!model.isEditingText && !model.canSelectAll)
+                Divider()
+                Button(model.selection == nil ? "Split at Playhead" : "Split at Highlight") { model.split() }
+                    .keyboardShortcut("t")
+                    .disabled(model.isEditingText || !model.canSplit)
+            }
         }
+    }
+
+    private func sendToText(_ action: Selector) {
+        NSApp.sendAction(action, to: nil, from: nil)
     }
 }

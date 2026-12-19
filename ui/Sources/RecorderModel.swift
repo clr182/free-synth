@@ -32,6 +32,27 @@ struct NoteSelection: Equatable {
     let noteID: UUID
 }
 
+/// A stretch of one clip that has been dragged over, in seconds from the clip's start.
+struct RangeSelection: Equatable {
+    let trackID: UUID
+    var start: TimeInterval
+    var end: TimeInterval
+}
+
+/// What a clip, or a stretch of one, is made of. This is what copy keeps, and
+/// what a new clip is built from when a track is split or pasted into.
+struct ClipContent {
+    let url: URL
+    let sourceStart: TimeInterval
+    let duration: TimeInterval
+    let name: String
+    let gain: Float
+    let notes: [Note]
+    let controls: [ControlEvent]
+    let notesStale: Bool
+    let peaks: [Float]
+}
+
 /// The app's state: the open session, its tracks, and the transport.
 ///
 /// Recording goes through the shared engine in recorder.h, the same one the
@@ -63,6 +84,16 @@ final class RecorderModel: ObservableObject {
     /// The span of keys each open piano roll shows, lowest to highest.
     @Published private(set) var rollRanges: [UUID: ClosedRange<Int>] = [:]
     @Published var selectedNote: NoteSelection?
+
+    /// The row and the clip that were last clicked, and the stretch of a clip
+    /// that has been dragged over. Cut, copy, paste and split act on these.
+    @Published private(set) var activeLane: UUID?
+    @Published private(set) var activeTrackID: UUID?
+    @Published private(set) var selection: RangeSelection?
+    /// Which clip each row's piano roll shows, once one has been clicked.
+    @Published private(set) var laneFocus: [UUID: UUID] = [:]
+    /// What was last cut or copied.
+    @Published private(set) var clipboard: ClipContent?
     /// Beats per minute. With `grid`, sets where notes snap to.
     @Published var tempo: Double = 120 {
         didSet {
@@ -163,6 +194,7 @@ final class RecorderModel: ObservableObject {
                 self?.stopRecording()
                 self?.finishRender(cancelled: true)
                 self?.save()
+                self?.setClipboard(nil)
             }
         }
     }
@@ -269,10 +301,11 @@ final class RecorderModel: ObservableObject {
         phase = .idle
     }
 
-    /// Every finished track with the volume it should play at right now.
-    private func mix() -> [MixTrack] {
+    /// Every finished clip with the volume it should play at right now.
+    func mix() -> [MixTrack] {
         tracks.filter { !$0.isRecording }.map {
-            MixTrack(id: $0.id, url: $0.url, offset: $0.offset, volume: volume(of: $0))
+            MixTrack(id: $0.id, url: $0.url, offset: $0.offset, start: $0.sourceStart,
+                     length: $0.duration, volume: volume(of: $0))
         }
     }
 
@@ -399,7 +432,7 @@ final class RecorderModel: ObservableObject {
             return
         }
 
-        let track = Track(url: url, name: "Track \(tracks.count + 1)", offset: position)
+        let track = Track(url: url, name: "Track \(lanes.count + 1)", offset: position)
         track.isRecording = true
         track.onChange = { [weak self] in self?.trackChanged() }
         tracks.append(track)
@@ -512,7 +545,7 @@ final class RecorderModel: ObservableObject {
             // Show what was played straight away.
             if !track.notes.isEmpty {
                 rollRanges[track.id] = Self.keyRange(for: track.notes)
-                notesShown.insert(track.id)
+                notesShown.insert(track.lane)
             }
         }
         refreshTimeline()
@@ -536,23 +569,56 @@ final class RecorderModel: ObservableObject {
         if wanted != timelineSeconds { timelineSeconds = wanted }
     }
 
-    func delete(_ track: Track) {
-        guard phase == .idle || phase == .playing else { return }
-        if phase == .playing { stopPlayback() }
-        if FileManager.default.fileExists(atPath: track.url.path) {
+    /// Removes a row of the timeline and every clip on it.
+    func deleteLane(_ id: UUID) {
+        guard readyToEdit() else { return }
+        discard(tracks.filter { $0.lane == id })
+    }
+
+    /// Takes clips out of the session. An audio file goes to the Trash once
+    /// no clip, and nothing that was copied, still uses it.
+    private func discard(_ doomed: [Track]) {
+        let ids = Set(doomed.map(\.id))
+        tracks.removeAll { ids.contains($0.id) }
+        for track in doomed {
+            rollRanges[track.id] = nil
+            if laneFocus[track.lane] == track.id { laneFocus[track.lane] = nil }
+        }
+        if let id = activeTrackID, ids.contains(id) { activeTrackID = nil }
+        if let selection, ids.contains(selection.trackID) { self.selection = nil }
+        if let note = selectedNote, ids.contains(note.trackID) { selectedNote = nil }
+        let lanesLeft = Set(tracks.map(\.lane))
+        notesShown.formIntersection(lanesLeft)
+        if let lane = activeLane, !lanesLeft.contains(lane) { activeLane = nil }
+
+        var stuck: [String] = []
+        for url in Set(doomed.map(\.url)) where !isInUse(url) && FileManager.default.fileExists(atPath: url.path) {
             do {
-                try FileManager.default.trashItem(at: track.url, resultingItemURL: nil)
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             } catch {
-                notice = .warning("Can't move \(track.name) to the Trash: \(error.localizedDescription)")
-                return
+                stuck.append(url.lastPathComponent)
             }
         }
-        tracks.removeAll { $0 === track }
-        notesShown.remove(track.id)
-        rollRanges[track.id] = nil
-        if selectedNote?.trackID == track.id { selectedNote = nil }
+        if !stuck.isEmpty {
+            notice = .warning("Can't move \(stuck.joined(separator: ", ")) to the Trash, so it is still in the session folder.")
+        }
         refreshTimeline()
         save()
+    }
+
+    /// Whether any clip, or what was last copied, still plays from this file.
+    private func isInUse(_ url: URL) -> Bool {
+        tracks.contains { $0.url.path == url.path } || clipboard?.url.path == url.path
+    }
+
+    /// Replaces what is held for pasting. A cut clip's audio file is kept
+    /// only for as long as it can still be pasted.
+    private func setClipboard(_ content: ClipContent?) {
+        let old = clipboard
+        clipboard = content
+        if let old, !isInUse(old.url) {
+            try? FileManager.default.trashItem(at: old.url, resultingItemURL: nil)
+        }
     }
 
     func importAudio() {
@@ -585,20 +651,31 @@ final class RecorderModel: ObservableObject {
         save()
     }
 
-    /// Adds a finished track to the session and loads its length and waveform.
+    /// Adds a finished clip to the session and loads its length and waveform.
     private func adopt(_ track: Track) {
         track.onChange = { [weak self] in self?.trackChanged() }
-        if let file = try? AVAudioFile(forReading: track.url) {
+        if !track.isPart, let file = try? AVAudioFile(forReading: track.url) {
             track.duration = Double(file.length) / file.fileFormat.sampleRate
         }
         tracks.append(track)
+        loadWaveform(track)
+    }
 
+    /// Reads a clip's waveform from its file, in the background.
+    private func loadWaveform(_ track: Track) {
         let url = track.url
+        let start = track.sourceStart
+        let part = track.isPart
+        let duration = track.duration
         Task { [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) { try? Waveform.load(url) }.value
-            guard let loaded else { return }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                try? Waveform.load(url, from: start, length: part ? duration : nil)
+            }.value
+            // The clip may have been split or re-recorded while its file was being read.
+            guard let loaded, track.url == url, track.sourceStart == start, track.isPart == part,
+                  !part || track.duration == duration else { return }
             track.peaks = loaded.peaks
-            track.duration = loaded.duration
+            if !part || loaded.duration < duration { track.duration = loaded.duration }
             self?.refreshTimeline()
         }
     }
@@ -757,13 +834,23 @@ final class RecorderModel: ObservableObject {
         rollRanges[track.id] ?? Self.keyRange(for: track.notes)
     }
 
-    func toggleNotes(_ track: Track) {
-        if notesShown.contains(track.id) {
-            notesShown.remove(track.id)
-            if selectedNote?.trackID == track.id { selectedNote = nil }
+    /// The clip whose notes a row's piano roll shows: the one last clicked,
+    /// or until then the first that has notes.
+    func rollTrack(in lane: Lane) -> Track {
+        if let id = laneFocus[lane.id], let track = lane.tracks.first(where: { $0.id == id }) { return track }
+        return lane.tracks.first { !$0.notes.isEmpty } ?? lane.tracks[0]
+    }
+
+    func toggleNotes(_ lane: Lane) {
+        if notesShown.contains(lane.id) {
+            notesShown.remove(lane.id)
+            if let selected = selectedNote, lane.tracks.contains(where: { $0.id == selected.trackID }) {
+                selectedNote = nil
+            }
         } else {
+            let track = rollTrack(in: lane)
             rollRanges[track.id] = Self.keyRange(for: track.notes)
-            notesShown.insert(track.id)
+            notesShown.insert(lane.id)
         }
     }
 
@@ -849,6 +936,313 @@ final class RecorderModel: ObservableObject {
         ], to: destination)
     }
 
+    // MARK: Editing clips
+
+    /// The rows of the timeline from top to bottom, each with its clips.
+    var lanes: [Lane] {
+        var order: [UUID] = []
+        var members: [UUID: [Track]] = [:]
+        for track in tracks {
+            if members[track.lane] == nil { order.append(track.lane) }
+            members[track.lane, default: []].append(track)
+        }
+        return order.map { Lane(id: $0, tracks: members[$0] ?? []) }
+    }
+
+    private func track(_ id: UUID?) -> Track? {
+        guard let id else { return nil }
+        return tracks.first { $0.id == id }
+    }
+
+    private var canEdit: Bool { phase == .idle || phase == .playing }
+
+    /// Stops playback so an edit can go ahead. False while recording.
+    private func readyToEdit() -> Bool {
+        if phase == .playing { stopPlayback() }
+        return phase == .idle
+    }
+
+    /// What cut and copy act on: the highlighted stretch of a clip, or
+    /// failing that the whole of the clip that was last clicked.
+    private var editTarget: (track: Track, start: TimeInterval, end: TimeInterval)? {
+        if let selection, let track = track(selection.trackID) { return (track, selection.start, selection.end) }
+        if let track = track(activeTrackID), !track.isRecording { return (track, 0, track.duration) }
+        return nil
+    }
+
+    var canCopy: Bool { canEdit && editTarget != nil }
+    var canPaste: Bool { canEdit && clipboard != nil }
+    var canSplit: Bool { canEdit && tracks.contains { !$0.isRecording } }
+
+    /// Whether a row has something to split: a highlight, or a clip under the playhead.
+    func canSplit(inLane lane: UUID) -> Bool {
+        guard canEdit else { return false }
+        if let selection, track(selection.trackID)?.lane == lane { return true }
+        return tracks.contains { $0.lane == lane && crosses($0, live.position) }
+    }
+
+    /// Whether a point on the timeline is inside a clip, clear of its ends.
+    private func crosses(_ track: Track, _ position: TimeInterval) -> Bool {
+        !track.isRecording && position >= track.offset + 0.01 && position <= track.end - 0.01
+    }
+    var canSelectAll: Bool { canEdit && track(activeTrackID) != nil }
+    /// Whether the Delete key has something to remove: a note, or a stretch of a clip.
+    var canDelete: Bool { (phase == .idle && selectedNote != nil) || (canEdit && selection != nil) }
+
+    private func activate(_ track: Track) {
+        activeLane = track.lane
+        activeTrackID = track.id
+        focus(track)
+    }
+
+    /// Points the row's piano roll at this clip.
+    private func focus(_ track: Track) {
+        guard laneFocus[track.lane] != track.id else { return }
+        laneFocus[track.lane] = track.id
+        rollRanges[track.id] = Self.keyRange(for: track.notes)
+        // A note selected in another clip of the row is now out of sight.
+        if let selected = selectedNote, selected.trackID != track.id,
+           self.track(selected.trackID)?.lane == track.lane {
+            selectedNote = nil
+        }
+    }
+
+    /// A click on a row: moves the playhead there, and makes the row, and
+    /// the clip under the pointer if there is one, what the next edit acts on.
+    func click(lane: UUID, track: Track?, at time: TimeInterval) {
+        guard canEdit else { return }
+        pick(lane: lane, track: track)
+        seek(to: time)
+    }
+
+    /// Makes a row, and a clip on it if one is given, what the next edit
+    /// acts on, without moving the playhead. This is what a right-click does.
+    func pick(lane: UUID, track: Track?) {
+        guard canEdit else { return }
+        activeLane = lane
+        activeTrackID = track?.id
+        if let track { focus(track) }
+        if selection != nil { selection = nil }
+    }
+
+    /// Highlights a stretch of a clip, given in seconds from the clip's start.
+    func select(_ track: Track, from one: TimeInterval, to other: TimeInterval) {
+        guard canEdit, !track.isRecording else { return }
+        let start = max(0, min(one, other))
+        let end = min(track.duration, max(one, other))
+        if activeLane != track.lane { activeLane = track.lane }
+        if activeTrackID != track.id { activeTrackID = track.id }
+        focus(track)
+        if selectedNote != nil { selectedNote = nil }
+        let range = end - start >= 0.01 ? RangeSelection(trackID: track.id, start: start, end: end) : nil
+        if range != selection { selection = range }
+    }
+
+    /// Call when a highlighting drag ends: the playhead goes to where the highlight starts.
+    func finishSelecting() {
+        guard phase == .idle, let selection, let track = track(selection.trackID) else { return }
+        live.position = track.offset + selection.start
+    }
+
+    /// Highlights the whole of the clip that was last clicked.
+    func selectAll() {
+        guard let track = track(activeTrackID) else { return }
+        selectWhole(track)
+    }
+
+    /// Highlights the whole of a clip. This is what a double-click does.
+    func selectWhole(_ track: Track) {
+        guard canEdit, !track.isRecording else { return }
+        pick(lane: track.lane, track: track)
+        if selectedNote != nil { selectedNote = nil }
+        selection = RangeSelection(trackID: track.id, start: 0, end: track.duration)
+    }
+
+    /// How far a clip can be dragged before it runs into its neighbours on the same row.
+    func moveLimits(for track: Track) -> ClosedRange<TimeInterval> {
+        let others = tracks.filter { $0.lane == track.lane && $0 !== track }
+        let lower = others.filter { $0.end <= track.offset + 0.001 }.map(\.end).max() ?? 0
+        let upper = others.filter { $0.offset >= track.end - 0.001 }.map { $0.offset - track.duration }.min()
+        return lower...max(lower, upper ?? .greatestFiniteMagnitude)
+    }
+
+    /// What a stretch of a clip is made of: the same audio file, and the
+    /// notes that start within the stretch, timed from its start. A note
+    /// still sounding at the end of the stretch is cut short there.
+    private func content(of track: Track, from start: TimeInterval, to end: TimeInterval) -> ClipContent {
+        // The last stretch of a clip also takes any notes placed after its audio ends.
+        let noteEnd = end >= track.duration - 0.001 ? TimeInterval.infinity : end
+        let notes: [Note] = track.notes.compactMap { note in
+            guard note.start >= start, note.start < noteEnd else { return nil }
+            var copy = note
+            copy.start = note.start - start
+            copy.duration = max(0.01, min(note.duration, noteEnd - note.start))
+            return copy
+        }
+        let controls: [ControlEvent] = track.controls.compactMap { control in
+            guard control.time >= start, control.time < noteEnd else { return nil }
+            var copy = control
+            copy.time = control.time - start
+            return copy
+        }
+        let firstPeak = min(track.peaks.count, Int(start * Waveform.peaksPerSecond))
+        let lastPeak = min(track.peaks.count, max(firstPeak, Int((end * Waveform.peaksPerSecond).rounded(.up))))
+        return ClipContent(url: track.url, sourceStart: track.sourceStart + start, duration: end - start,
+                           name: track.name, gain: track.gain, notes: notes, controls: controls,
+                           notesStale: track.notesStale, peaks: Array(track.peaks[firstPeak..<lastPeak]))
+    }
+
+    /// A new clip made from `content`. On an existing row it takes that row's name and mix settings.
+    private func makeClip(_ content: ClipContent, offset: TimeInterval, beside neighbour: Track?,
+                          name: String? = nil) -> Track {
+        let clip = Track(lane: neighbour?.lane, url: content.url, name: neighbour?.name ?? name ?? content.name,
+                         offset: offset, gain: neighbour?.gain ?? content.gain,
+                         muted: neighbour?.muted ?? false, soloed: neighbour?.soloed ?? false)
+        clip.sourceStart = content.sourceStart
+        clip.isPart = true
+        clip.duration = content.duration
+        clip.peaks = content.peaks
+        clip.notes = content.notes.map { note in
+            var copy = note
+            copy.id = UUID()
+            return copy
+        }
+        clip.controls = content.controls
+        clip.notesStale = content.notesStale
+        clip.onChange = { [weak self] in self?.trackChanged() }
+        return clip
+    }
+
+    /// Cuts a clip in two at `time`, in seconds from its start, and returns
+    /// the later piece. Nil if that point is at, or outside, the clip's ends.
+    @discardableResult
+    private func divide(_ track: Track, at time: TimeInterval) -> Track? {
+        guard time >= 0.01, time <= track.duration - 0.01,
+              let index = tracks.firstIndex(where: { $0 === track }) else { return nil }
+        let later = makeClip(content(of: track, from: time, to: track.duration),
+                             offset: track.offset + time, beside: track)
+        let kept = content(of: track, from: 0, to: time)
+        track.notes = kept.notes
+        track.controls = kept.controls
+        track.peaks = kept.peaks
+        track.duration = time
+        track.isPart = true
+        tracks.insert(later, at: index + 1)
+        loadWaveform(track)
+        loadWaveform(later)
+        return later
+    }
+
+    /// Splits a clip in two at the playhead, or at both ends of the
+    /// highlighted stretch. Given a row, only that row's clips are split.
+    func split(inLane lane: UUID? = nil) {
+        guard readyToEdit() else { return }
+        if let selection, let track = track(selection.trackID), lane == nil || track.lane == lane {
+            let tail = divide(track, at: selection.end)
+            let middle = divide(track, at: selection.start)
+            guard tail != nil || middle != nil else { return }  // the whole clip was highlighted
+            let piece = middle ?? track
+            activate(piece)
+            self.selection = RangeSelection(trackID: piece.id, start: 0, end: piece.duration)
+        } else {
+            let position = live.position
+            let crossed = tracks.filter { (lane == nil || $0.lane == lane) && crosses($0, position) }
+            var target = crossed.first { $0.id == activeTrackID }
+            if target == nil, crossed.count == 1 { target = crossed[0] }
+            guard let target, let later = divide(target, at: position - target.offset) else {
+                notice = .info(crossed.count > 1
+                    ? "More than one track is under the playhead. Click the one to split, then split again."
+                    : "Click a track at the point where it should be split, then split again.")
+                return
+            }
+            activate(later)
+        }
+        notice = nil
+        refreshTimeline()
+        save()
+    }
+
+    func copy() {
+        guard canEdit, let target = editTarget else { return }
+        setClipboard(content(of: target.track, from: target.start, to: target.end))
+    }
+
+    func cut() {
+        guard readyToEdit(), let target = editTarget else { return }
+        setClipboard(content(of: target.track, from: target.start, to: target.end))
+        remove(target.track, from: target.start, to: target.end)
+    }
+
+    /// The Delete key: removes the selected note, or else the highlighted stretch of a clip.
+    func deleteSelection() {
+        if selectedNote != nil {
+            deleteSelectedNote()
+            return
+        }
+        deleteHighlight()
+    }
+
+    /// Removes the highlighted stretch of a clip, leaving a gap.
+    func deleteHighlight() {
+        guard readyToEdit(), let selection, let track = track(selection.trackID) else { return }
+        remove(track, from: selection.start, to: selection.end)
+    }
+
+    /// Takes a stretch out of a clip, leaving a gap. What was before and
+    /// after it stay where they are, as separate clips.
+    private func remove(_ track: Track, from start: TimeInterval, to end: TimeInterval) {
+        selection = nil
+        divide(track, at: end)
+        let doomed = divide(track, at: start) ?? track
+        discard([doomed])
+    }
+
+    /// Copies the highlighted stretch of a clip onto a new row, at the same
+    /// place in time. The clip it came from is left as it is.
+    func newTrackFromHighlight() {
+        guard readyToEdit(), let selection, let track = track(selection.trackID) else { return }
+        let clip = makeClip(content(of: track, from: selection.start, to: selection.end),
+                            offset: track.offset + selection.start, beside: nil, name: "\(track.name) copy")
+        tracks.append(clip)
+        loadWaveform(clip)
+        self.selection = nil
+        activate(clip)
+        notice = nil
+        refreshTimeline()
+        save()
+    }
+
+    /// Puts what was copied at the playhead: on the row last clicked if
+    /// there is room for it there, and otherwise on a new row.
+    func paste() {
+        guard readyToEdit(), let content = clipboard else { return }
+        guard FileManager.default.fileExists(atPath: content.url.path) else {
+            notice = .warning("The audio that was copied is no longer in the session folder, so it can't be pasted.")
+            clipboard = nil
+            return
+        }
+        notice = nil
+        let position = live.position
+        let end = position + content.duration
+        var neighbour: Track?
+        if let lane = activeLane {
+            let members = tracks.filter { $0.lane == lane }
+            if members.allSatisfy({ $0.end <= position + 0.001 || $0.offset >= end - 0.001 }) {
+                neighbour = members.first
+            } else {
+                notice = .info("That track already has audio at the playhead, so the copy went on a new track.")
+            }
+        }
+        let clip = makeClip(content, offset: position, beside: neighbour, name: "\(content.name) copy")
+        tracks.append(clip)
+        loadWaveform(clip)
+        activate(clip)
+        selection = nil
+        live.position = clip.end  // pasting again continues from here
+        refreshTimeline()
+        save()
+    }
+
     // MARK: Re-recording from notes
 
     /// Plays a track's notes into the synth and records what comes out, which
@@ -884,8 +1278,12 @@ final class RecorderModel: ObservableObject {
         }
         timed.sort { ($0.time, $0.order) < ($1.time, $1.order) }  // at the same instant, offs before ons
 
-        // Long enough for the last note to die away, and no shorter than before.
-        let length = max(track.duration, (timed.last?.time ?? 0) + 2)
+        // Long enough for the last note to die away, and no shorter than
+        // before, but stopping short of the next clip on the same row.
+        var length = max(track.duration, (timed.last?.time ?? 0) + 2)
+        let next = tracks.filter { $0.lane == track.lane && $0 !== track && $0.offset >= track.end - 0.001 }
+            .map(\.offset).min()
+        if let next { length = max(track.duration, min(length, next - track.offset)) }
         let url = uniqueURL(named: "fm1-\(timestamp()).wav")
         let startHost = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.4)
 
@@ -915,6 +1313,7 @@ final class RecorderModel: ObservableObject {
                          status: $0.status, data1: $0.data1, data2: $0.data2)
         }
         render = Render(track: track, url: url, messages: messages, destination: destination)
+        if selection?.trackID == track.id { selection = nil }
         recording = started
         recordingUID = uid
         phase = .rendering
@@ -983,10 +1382,13 @@ final class RecorderModel: ObservableObject {
 
         let old = track.url
         track.url = render.url
+        track.sourceStart = 0
+        track.isPart = false
         track.peaks = peaks
         track.duration = result.seconds
         track.notesStale = false
-        try? FileManager.default.trashItem(at: old, resultingItemURL: nil)
+        // Other clips split from the same recording may still play the old file.
+        if !isInUse(old) { try? FileManager.default.trashItem(at: old, resultingItemURL: nil) }
         if result.peak >= 1 {
             notice = .warning("The signal clipped. Turn the synth's volume down a little and re-record.")
         }
@@ -1019,8 +1421,13 @@ final class RecorderModel: ObservableObject {
                 missing += 1
                 continue
             }
-            let track = Track(id: record.id, url: url, name: record.name, offset: record.offset,
+            let track = Track(id: record.id, lane: record.lane, url: url, name: record.name, offset: record.offset,
                               gain: record.gain, muted: record.muted, soloed: record.soloed)
+            track.sourceStart = record.sourceStart ?? 0
+            if let length = record.length {
+                track.isPart = true
+                track.duration = length
+            }
             track.notes = record.notes ?? []
             track.controls = record.controls ?? []
             track.notesStale = record.notesStale ?? false
@@ -1053,7 +1460,10 @@ final class RecorderModel: ObservableObject {
                         gain: $0.gain, muted: $0.muted, soloed: $0.soloed,
                         notes: $0.notes.isEmpty ? nil : $0.notes,
                         controls: $0.controls.isEmpty ? nil : $0.controls,
-                        notesStale: $0.notesStale ? true : nil)
+                        notesStale: $0.notesStale ? true : nil,
+                        lane: $0.lane == $0.id ? nil : $0.lane,
+                        sourceStart: $0.isPart ? $0.sourceStart : nil,
+                        length: $0.isPart ? $0.duration : nil)
         })
         session.tempo = tempo
         session.grid = grid
@@ -1072,10 +1482,15 @@ final class RecorderModel: ObservableObject {
         finishRender(cancelled: true)
         stopPlayback()
         save()
+        setClipboard(nil)  // a clip can't be pasted into another session's folder
         notice = nil
         notesShown = []
         rollRanges = [:]
         selectedNote = nil
+        activeLane = nil
+        activeTrackID = nil
+        selection = nil
+        laneFocus = [:]
         folder = url
         defaults.set(url.path, forKey: "session")
         loadSession()

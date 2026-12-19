@@ -1,9 +1,13 @@
+import AppKit
 import SwiftUI
 
 private enum Layout {
     static let headerWidth: CGFloat = 200
     static let laneHeight: CGFloat = 84
     static let rulerHeight: CGFloat = 24
+    /// A clip is a little shorter than its row, and has a bar along its top to drag it by.
+    static let clipInset: CGFloat = 5
+    static let handleHeight: CGFloat = 13
     /// Waveforms are drawn in tiles this wide, so a long track never needs one enormous canvas.
     static let tileWidth: CGFloat = 512
     /// Height of one key's row in a piano roll, and the width of the keyboard beside it.
@@ -31,23 +35,26 @@ struct TimelineView: View {
             let viewport = max(100, geometry.size.width - Layout.headerWidth - 1)
             let pps = model.pixelsPerSecond
             let width = max(viewport, CGFloat(model.timelineSeconds * pps))
-            // Each track is a lane, plus a piano roll underneath when its notes are open.
-            let rolls: CGFloat = model.tracks.reduce(0) { sum, track in
-                model.notesShown.contains(track.id) ? sum + Layout.rollHeight(model.keyRange(for: track)) + 1 : sum
+            // Each track is a row of clips, plus a piano roll underneath when its notes are open.
+            let lanes = model.lanes
+            let rolls: CGFloat = lanes.reduce(0) { sum, lane in
+                model.notesShown.contains(lane.id)
+                    ? sum + Layout.rollHeight(model.keyRange(for: model.rollTrack(in: lane))) + 1 : sum
             }
-            let height = Layout.rulerHeight + 1 + CGFloat(model.tracks.count) * (Layout.laneHeight + 1) + rolls
+            let height = Layout.rulerHeight + 1 + CGFloat(lanes.count) * (Layout.laneHeight + 1) + rolls
 
             ScrollView(.vertical) {
                 HStack(alignment: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: Layout.rulerHeight)
                         Separator()
-                        ForEach(model.tracks) { track in
-                            TrackHeader(track: track).frame(height: Layout.laneHeight)
+                        ForEach(lanes) { lane in
+                            TrackHeader(track: lane.tracks[0], lane: lane).frame(height: Layout.laneHeight)
                             Separator()
-                            if model.notesShown.contains(track.id) {
-                                let keys = model.keyRange(for: track)
-                                NotesHeader(track: track, keys: keys).frame(height: Layout.rollHeight(keys))
+                            if model.notesShown.contains(lane.id) {
+                                let shown = model.rollTrack(in: lane)
+                                let keys = model.keyRange(for: shown)
+                                NotesHeader(track: shown, keys: keys).frame(height: Layout.rollHeight(keys))
                                 Separator()
                             }
                         }
@@ -64,12 +71,12 @@ struct TimelineView: View {
                                 VStack(alignment: .leading, spacing: 0) {
                                     Ruler(pps: pps, width: width).frame(height: Layout.rulerHeight)
                                     Separator()
-                                    ForEach(model.tracks) { track in
-                                        TrackLane(track: track, pps: pps, movable: model.phase == .idle)
-                                            .frame(width: width, height: Layout.laneHeight, alignment: .leading)
+                                    ForEach(lanes) { lane in
+                                        LaneRow(lane: lane, pps: pps, width: width)
                                         Separator()
-                                        if model.notesShown.contains(track.id) {
-                                            PianoRoll(track: track, keys: model.keyRange(for: track), pps: pps, width: width)
+                                        if model.notesShown.contains(lane.id) {
+                                            let shown = model.rollTrack(in: lane)
+                                            PianoRoll(track: shown, keys: model.keyRange(for: shown), pps: pps, width: width)
                                             Separator()
                                         }
                                     }
@@ -94,9 +101,12 @@ struct TimelineView: View {
 
 // MARK: - Track header
 
+/// The left-hand end of a row: its name and mix settings, which every clip on the row shares.
 private struct TrackHeader: View {
     @EnvironmentObject private var model: RecorderModel
+    /// The row's first clip, which the name and settings are read from.
     @ObservedObject var track: Track
+    let lane: Lane
 
     @State private var editing = false
     @State private var draft = ""
@@ -122,36 +132,42 @@ private struct TrackHeader: View {
                         .onTapGesture(count: 2, perform: rename)
                     Spacer(minLength: 0)
                     Button {
-                        model.toggleNotes(track)
+                        model.toggleNotes(lane)
                     } label: {
                         Image(systemName: "pianokeys")
-                            .foregroundStyle(model.notesShown.contains(track.id) ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(model.notesShown.contains(lane.id) ? Color.accentColor : Color.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .help(track.notes.isEmpty ? "Show the piano roll" : "Show the \(track.notes.count) notes played")
-                    .accessibilityLabel(model.notesShown.contains(track.id) ? "Hide notes of \(track.name)" : "Show notes of \(track.name)")
+                    .help(noteCount == 0 ? "Show the piano roll" : "Show the \(noteCount) notes played")
+                    .accessibilityLabel(model.notesShown.contains(lane.id) ? "Hide notes of \(track.name)" : "Show notes of \(track.name)")
                     Button {
-                        model.delete(track)
+                        model.deleteLane(lane.id)
                     } label: {
                         Image(systemName: "trash")
                     }
                     .buttonStyle(.borderless)
                     .disabled(track.isRecording)
-                    .help("Move this track to the Trash")
-                    .accessibilityLabel("Move \(track.name) to the Trash")
+                    .help(lane.tracks.count == 1 ? "Move this track to the Trash" : "Remove this track and all \(lane.tracks.count) of its clips")
+                    .accessibilityLabel("Remove \(track.name)")
                 }
             }
 
             HStack(spacing: 6) {
-                Toggle("M", isOn: $track.muted)
+                Toggle("M", isOn: Binding(
+                    get: { track.muted },
+                    set: { value in lane.tracks.forEach { $0.muted = value } }))
                     .toggleStyle(.button)
                     .help("Mute")
                     .accessibilityLabel("Mute \(track.name)")
-                Toggle("S", isOn: $track.soloed)
+                Toggle("S", isOn: Binding(
+                    get: { track.soloed },
+                    set: { value in lane.tracks.forEach { $0.soloed = value } }))
                     .toggleStyle(.button)
                     .help("Solo: play only this track and any others that are soloed")
                     .accessibilityLabel("Solo \(track.name)")
-                Slider(value: $track.gain, in: 0...2)
+                Slider(value: Binding(
+                    get: { track.gain },
+                    set: { value in lane.tracks.forEach { $0.gain = value } }), in: 0...2)
                     .controlSize(.small)
                     .help("Volume. The middle leaves the track as recorded.")
                     .accessibilityLabel("Volume of \(track.name)")
@@ -164,10 +180,14 @@ private struct TrackHeader: View {
             Button("Rename", action: rename)
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([track.url]) }
             Divider()
-            Button("Move to Trash", role: .destructive) { model.delete(track) }
-                .disabled(track.isRecording)
+            Button(lane.tracks.count == 1 ? "Move to Trash" : "Remove Track", role: .destructive) {
+                model.deleteLane(lane.id)
+            }
+            .disabled(track.isRecording)
         }
     }
+
+    private var noteCount: Int { model.rollTrack(in: lane).notes.count }
 
     private func rename() {
         draft = track.name
@@ -179,55 +199,263 @@ private struct TrackHeader: View {
     private func commit() {
         guard editing else { return }
         let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty { track.name = name }
+        if !name.isEmpty { lane.tracks.forEach { $0.name = name } }
         editing = false
         model.isEditingText = false
     }
 }
 
-// MARK: - Lanes
+// MARK: - Rows and clips
 
-/// One track's strip of the timeline: its waveform, placed at its offset.
-private struct TrackLane: View {
+/// One track's strip of the timeline, holding its clips.
+///
+/// The row handles the pointer for all of them: a click moves the playhead
+/// and picks the clip under it, a double-click highlights the whole clip, a
+/// drag on the bar along a clip's top moves the clip, and a drag across its
+/// waveform highlights that stretch.
+private struct LaneRow: View {
+    @EnvironmentObject private var model: RecorderModel
+    let lane: Lane
+    let pps: Double
+    let width: CGFloat
+
+    private enum Action {
+        case nothing
+        case move(Track, from: TimeInterval, within: ClosedRange<TimeInterval>)
+        case highlight(Track)
+    }
+    @State private var action: Action?
+    @State private var dragged = false
+    /// When and where the last click landed, to tell a double-click from two clicks.
+    @State private var lastClick: (time: TimeInterval, point: CGPoint)?
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(lane.tracks) { track in
+                ClipView(track: track, pps: pps,
+                         active: model.activeTrackID == track.id,
+                         highlight: model.selection?.trackID == track.id ? model.selection : nil)
+            }
+        }
+        .frame(width: width, height: Layout.laneHeight, alignment: .topLeading)
+        .background(RightClickMenu(menu: menu(at:)))
+        .contentShape(Rectangle())
+        .gesture(pointer, including: model.phase == .idle || model.phase == .playing ? .all : .none)
+        .help("Drag across a clip to highlight part of it, or double-click to highlight all of it. Drag the bar along its top to move it. Right-click for more.")
+    }
+
+    /// The menu for a right-click at a point on the row. Like a click, it
+    /// first picks the clip under the pointer, unless the pointer is on the
+    /// highlight, which then stays as what the menu acts on. The playhead
+    /// is left where it is.
+    private func menu(at point: CGPoint) -> NSMenu? {
+        guard model.phase == .idle || model.phase == .playing else { return nil }
+        let model = model
+        let lane = lane.id
+        let found = hit(point)?.track
+        var onHighlight = false
+        if let found, let highlight = model.selection, highlight.trackID == found.id {
+            let time = Double(point.x) / pps - found.offset
+            onHighlight = time >= highlight.start && time <= highlight.end
+        }
+        if !onHighlight { model.pick(lane: lane, track: found) }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ActionItem(onHighlight ? "Split at Highlight" : "Split at Playhead",
+                                enabled: model.canSplit(inLane: lane)) { model.split(inLane: lane) })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("Cut", enabled: model.canCopy) { model.cut() })
+        menu.addItem(ActionItem("Copy", enabled: model.canCopy) { model.copy() })
+        menu.addItem(ActionItem("Paste at Playhead", enabled: model.canPaste) { model.paste() })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("New Track from Highlighted Part", enabled: onHighlight) {
+            model.newTrackFromHighlight()
+        })
+        menu.addItem(ActionItem("Delete Highlighted Part", enabled: onHighlight) { model.deleteHighlight() })
+        return menu
+    }
+
+    /// The clip under a point, and whether the point is on the bar it's moved by.
+    private func hit(_ point: CGPoint) -> (track: Track, onHandle: Bool)? {
+        guard point.y >= Layout.clipInset, point.y <= Layout.laneHeight - Layout.clipInset else { return nil }
+        for track in lane.tracks.reversed() where !track.isRecording {
+            let left = CGFloat(track.offset * pps)
+            let right = left + max(2, CGFloat(track.duration * pps))
+            if point.x >= left, point.x <= right {
+                return (track, point.y < Layout.clipInset + Layout.handleHeight)
+            }
+        }
+        return nil
+    }
+
+    private var pointer: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { drag in
+                if action == nil {
+                    if let found = hit(drag.startLocation) {
+                        // Clips stay put while playing, but can still be highlighted.
+                        action = found.onHandle
+                            ? (model.phase == .idle
+                                ? .move(found.track, from: found.track.offset, within: model.moveLimits(for: found.track))
+                                : .nothing)
+                            : .highlight(found.track)
+                    } else {
+                        action = .nothing
+                    }
+                }
+                // A press that barely moves is a click, not a drag.
+                guard dragged || abs(drag.translation.width) > 3 else { return }
+                dragged = true
+                switch action {
+                case .move(let track, let origin, let limits):
+                    let offset = origin + Double(drag.translation.width) / pps
+                    track.offset = min(limits.upperBound, max(limits.lowerBound, offset))
+                case .highlight(let track):
+                    model.select(track, from: Double(drag.startLocation.x) / pps - track.offset,
+                                 to: Double(drag.location.x) / pps - track.offset)
+                case .nothing, nil:
+                    break
+                }
+            }
+            .onEnded { drag in
+                if !dragged {
+                    let point = drag.startLocation
+                    let found = hit(point)?.track
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if let found, let last = lastClick, now - last.time <= NSEvent.doubleClickInterval,
+                       abs(last.point.x - point.x) <= 4, abs(last.point.y - point.y) <= 4 {
+                        // The first click of the pair has already moved the playhead here.
+                        model.selectWhole(found)
+                        lastClick = nil
+                    } else {
+                        model.click(lane: lane.id, track: found, at: Double(point.x) / pps)
+                        lastClick = (now, point)
+                    }
+                } else if case .highlight = action {
+                    model.finishSelecting()
+                }
+                action = nil
+                dragged = false
+            }
+    }
+}
+
+/// A menu item that runs a closure.
+private final class ActionItem: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ title: String, enabled: Bool, _ run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+        isEnabled = enabled
+    }
+
+    required init(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func fire() { run() }
+}
+
+/// Sits behind a view and shows a menu when the view is right-clicked or
+/// Control-clicked. Unlike SwiftUI's own context menu, the menu is built at
+/// the moment of the click and is told where the click was.
+private struct RightClickMenu: NSViewRepresentable {
+    /// The menu for a click at a point in the view, measured from its top left. Nil shows nothing.
+    let menu: (CGPoint) -> NSMenu?
+
+    func makeNSView(context: Context) -> RightClickView {
+        let view = RightClickView()
+        view.makeMenu = menu
+        return view
+    }
+
+    func updateNSView(_ view: RightClickView, context: Context) {
+        view.makeMenu = menu
+    }
+}
+
+final class RightClickView: NSView {
+    var makeMenu: ((CGPoint) -> NSMenu?)?
+    /// How a menu is put on screen. Replaced in tests, where a real menu would wait for a choice.
+    static var present: (NSMenu, NSEvent, NSView) -> Void = { menu, event, view in
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+    private var monitor: Any?
+
+    override var isFlipped: Bool { true }
+
+    /// The view takes no clicks itself, so everything in front of it works as before.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        guard window != nil else { return }
+        // Watch the window's clicks, and claim the right-clicks that land on
+        // the part of this view that is in sight.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            guard let self, event.window === self.window,
+                  event.type == .rightMouseDown || event.modifierFlags.contains(.control) else { return event }
+            let point = self.convert(event.locationInWindow, from: nil)
+            // `visibleRect` allows for scrolling, but can reach past the view's own edges.
+            guard self.bounds.contains(point), self.visibleRect.contains(point),
+                  let menu = self.makeMenu?(point) else { return event }
+            Self.present(menu, event, self)
+            return nil
+        }
+    }
+}
+
+/// One clip: a bar to drag it by, and its waveform underneath.
+private struct ClipView: View {
     @ObservedObject var track: Track
     let pps: Double
-    let movable: Bool
-
-    @State private var dragOrigin: TimeInterval?
+    let active: Bool
+    let highlight: RangeSelection?
 
     var body: some View {
         let width = max(2, CGFloat(track.duration * pps))
+        let height = Layout.laneHeight - 2 * Layout.clipInset
         let tint: Color = track.isRecording ? .red : .accentColor
         let tiles = Int((width / Layout.tileWidth).rounded(.up))
         let shape = RoundedRectangle(cornerRadius: 4)
 
-        LazyHStack(spacing: 0) {
-            ForEach(0..<tiles, id: \.self) { index in
-                let start = CGFloat(index) * Layout.tileWidth
-                WaveTile(peaks: track.peaks, startX: start, pps: pps, color: tint)
-                    .frame(width: min(Layout.tileWidth, width - start))
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(tint.opacity(active ? 0.55 : 0.28))
+                .frame(height: Layout.handleHeight)
+            LazyHStack(spacing: 0) {
+                ForEach(0..<tiles, id: \.self) { index in
+                    let start = CGFloat(index) * Layout.tileWidth
+                    WaveTile(peaks: track.peaks, startX: start, pps: pps, color: tint)
+                        .frame(width: min(Layout.tileWidth, width - start))
+                }
+            }
+            .frame(width: width, height: height - Layout.handleHeight, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if let highlight {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.22))
+                        .frame(width: max(1, CGFloat((highlight.end - highlight.start) * pps)))
+                        .offset(x: CGFloat(highlight.start * pps))
+                }
             }
         }
-        .frame(width: width, height: Layout.laneHeight - 10, alignment: .leading)
-        .background(tint.opacity(0.14), in: shape)
-        .overlay(shape.strokeBorder(tint.opacity(0.45)))
+        .frame(width: width, height: height, alignment: .leading)
+        .background(tint.opacity(0.14))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(tint.opacity(active ? 0.95 : 0.45), lineWidth: active ? 1.5 : 1))
         .opacity(track.muted ? 0.45 : 1)
-        .contentShape(Rectangle())
-        .gesture(move, including: movable ? .all : .none)
-        .help(movable ? "Drag to move this track earlier or later" : "")
         .padding(.leading, CGFloat(track.offset * pps))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    }
-
-    /// Dragging slides the track in time. Measured in window coordinates,
-    /// because the view itself moves under the pointer as it's dragged.
-    private var move: some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .global)
-            .onChanged { drag in
-                if dragOrigin == nil { dragOrigin = track.offset }
-                track.offset = max(0, (dragOrigin ?? 0) + Double(drag.translation.width) / pps)
-            }
-            .onEnded { _ in dragOrigin = nil }
+        .padding(.top, Layout.clipInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityElement()
+        .accessibilityLabel("Clip of \(track.name), \(track.duration.formatted(.number.precision(.fractionLength(1)))) seconds long")
     }
 }
 
@@ -400,7 +628,8 @@ private struct PianoRoll: View {
             ForEach(0..<tiles, id: \.self) { index in
                 let start = CGFloat(index) * Layout.tileWidth
                 RollTile(notes: track.notes, selected: selectedID, keys: keys, pps: pps,
-                         startX: start, trackOffset: track.offset, stale: track.notesStale,
+                         startX: start, trackOffset: track.offset, trackLength: track.duration,
+                         stale: track.notesStale,
                          gridSeconds: model.gridSeconds, stepsPerBeat: model.grid.stepsPerBeat ?? 1)
                     .frame(width: min(Layout.tileWidth, width - start))
             }
@@ -499,6 +728,7 @@ private struct RollTile: View {
     let pps: Double
     let startX: CGFloat
     let trackOffset: TimeInterval
+    let trackLength: TimeInterval
     let stale: Bool
     /// Seconds between grid lines (nil when the grid is off) and how many make a beat.
     let gridSeconds: TimeInterval?
@@ -547,6 +777,19 @@ private struct RollTile: View {
                 }
             }
             drawGrid(context, size)
+
+            // Shade the time outside the clip these notes belong to.
+            let clipLeft = CGFloat(trackOffset * pps) - startX
+            let clipRight = CGFloat((trackOffset + trackLength) * pps) - startX
+            if clipLeft > 0 {
+                context.fill(Path(CGRect(x: 0, y: 0, width: min(size.width, clipLeft), height: size.height)),
+                             with: .color(.black.opacity(0.12)))
+            }
+            if clipRight < size.width {
+                let x = max(0, clipRight)
+                context.fill(Path(CGRect(x: x, y: 0, width: size.width - x, height: size.height)),
+                             with: .color(.black.opacity(0.12)))
+            }
 
             let color: Color = stale ? .orange : .accentColor
             for note in notes where keys.contains(note.pitch) {

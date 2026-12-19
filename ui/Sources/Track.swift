@@ -35,12 +35,24 @@ struct ControlEvent: Codable, Hashable {
     var data2: UInt8
 }
 
-/// One recording on the timeline: a WAV file plus where it sits and how it's mixed.
+/// One clip on the timeline: a WAV file, or part of one, plus where it sits
+/// and how it's mixed.
+///
+/// A recording starts out as one clip on a row of its own. Splitting it, or
+/// pasting into its row, gives the row more clips; they share `lane`, and
+/// with it their name and mix settings. Clips made that way point at the
+/// same audio file as the original, so no audio is copied or rewritten.
 @MainActor
 final class Track: ObservableObject, Identifiable {
     let id: UUID
-    /// The audio file. Replaced when the track is re-recorded from its notes.
+    /// The row of the timeline this clip sits on.
+    let lane: UUID
+    /// The audio file. Replaced when the clip is re-recorded from its notes.
     @Published var url: URL
+    /// Where in the file this clip starts, in seconds, and whether it plays
+    /// only part of the file (`duration` then says how much).
+    var sourceStart: TimeInterval = 0
+    var isPart = false
 
     @Published var name: String { didSet { if name != oldValue { onChange?() } } }
     /// Where the audio starts on the timeline, in seconds.
@@ -66,9 +78,10 @@ final class Track: ObservableObject, Identifiable {
 
     var end: TimeInterval { offset + duration }
 
-    init(id: UUID = UUID(), url: URL, name: String, offset: TimeInterval,
+    init(id: UUID = UUID(), lane: UUID? = nil, url: URL, name: String, offset: TimeInterval,
          gain: Float = 1, muted: Bool = false, soloed: Bool = false) {
         self.id = id
+        self.lane = lane ?? id
         self.url = url
         self.name = name
         self.offset = offset
@@ -91,6 +104,18 @@ struct TrackRecord: Codable {
     var notes: [Note]?
     var controls: [ControlEvent]?
     var notesStale: Bool?
+    // Optional so sessions saved before tracks could be split still open.
+    // `lane` is the row the clip is on. `sourceStart` and `length` are set
+    // when the clip plays only part of its file.
+    var lane: UUID?
+    var sourceStart: Double?
+    var length: Double?
+}
+
+/// A row of the timeline and the clips on it.
+struct Lane: Identifiable {
+    let id: UUID
+    let tracks: [Track]
 }
 
 struct SessionFile: Codable {
@@ -136,11 +161,18 @@ enum GridStep: String, Codable, CaseIterable, Identifiable {
 enum Waveform {
     static let peaksPerSecond = Double(FMR_PEAKS_PER_SECOND)
 
-    /// Reads a whole audio file and reduces it to the same overview the
-    /// recording engine produces live. Safe to call off the main thread.
-    nonisolated static func load(_ url: URL) throws -> (peaks: [Float], duration: TimeInterval) {
+    /// Reads an audio file, or the part of it from `start` lasting `length`,
+    /// and reduces it to the same overview the recording engine produces
+    /// live. Safe to call off the main thread.
+    nonisolated static func load(_ url: URL, from start: TimeInterval = 0,
+                                 length: TimeInterval? = nil) throws -> (peaks: [Float], duration: TimeInterval) {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
+        let rate = format.sampleRate
+        let first = min(file.length, max(0, AVAudioFramePosition((start * rate).rounded())))
+        let last = length.map { min(file.length, max(first, AVAudioFramePosition(((start + $0) * rate).rounded()))) }
+            ?? file.length
+        file.framePosition = first
         let framesPerPeak = max(1, Int((format.sampleRate / peaksPerSecond).rounded()))
         let chunk: AVAudioFrameCount = 65536
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else {
@@ -148,12 +180,12 @@ enum Waveform {
         }
 
         var peaks: [Float] = []
-        peaks.reserveCapacity(Int(file.length) / framesPerPeak + 1)
+        peaks.reserveCapacity(Int(last - first) / framesPerPeak + 1)
         var slicePeak: Float = 0
         var sliceFrames = 0
 
-        while file.framePosition < file.length {
-            try file.read(into: buffer, frameCount: chunk)
+        while file.framePosition < last {
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(chunk), last - file.framePosition)))
             let frames = Int(buffer.frameLength)
             guard frames > 0, let channels = buffer.floatChannelData else { break }
             for frame in 0..<frames {
@@ -168,6 +200,7 @@ enum Waveform {
                 }
             }
         }
-        return (peaks, Double(file.length) / format.sampleRate)
+        if sliceFrames > 0 { peaks.append(slicePeak) }
+        return (peaks, Double(last - first) / rate)
     }
 }
