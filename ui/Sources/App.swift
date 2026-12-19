@@ -27,6 +27,19 @@ struct FMRecorderApp: App {
                 Divider()
                 Button("Show Session in Finder", action: model.revealSession)
             }
+            // Undo and redo act on the session, except while a name or the tempo is being typed.
+            CommandGroup(replacing: .undoRedo) {
+                Button(model.isEditingText || model.undoName == nil ? "Undo" : "Undo \(model.undoName ?? "")") {
+                    if model.isEditingText { sendToText(Selector(("undo:"))) } else { model.undo() }
+                }
+                .keyboardShortcut("z")
+                .disabled(!model.isEditingText && !model.canUndo)
+                Button(model.isEditingText || model.redoName == nil ? "Redo" : "Redo \(model.redoName ?? "")") {
+                    if model.isEditingText { sendToText(Selector(("redo:"))) } else { model.redo() }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!model.isEditingText && !model.canRedo)
+            }
             // Cut, copy and paste act on clips, except while a name or the
             // tempo is being typed, when they go to the text field as usual.
             CommandGroup(replacing: .pasteboard) {
@@ -56,6 +69,9 @@ struct FMRecorderApp: App {
                 Button(model.selection == nil ? "Split at Playhead" : "Split at Highlight") { model.split() }
                     .keyboardShortcut("t")
                     .disabled(model.isEditingText || !model.canSplit)
+                Button("Join Clips") { model.join() }
+                    .keyboardShortcut("j")
+                    .disabled(model.isEditingText || !model.canJoin)
             }
         }
     }

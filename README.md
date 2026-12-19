@@ -60,7 +60,8 @@ Each recording becomes a track, and the tracks already there play along while yo
 | Zoom | ⌘= and ⌘− |
 | Rename a track | Double-click its name |
 | Mute, solo, volume | M, S and the slider on each track |
-| Delete a track | The trash button. The audio file goes to the Trash. |
+| Delete a track | The trash button. The audio file goes to the Trash when you quit. |
+| Undo or redo | ⌘Z and ⇧⌘Z |
 
 A new track is shifted to make up for the delay your Mac reports, so it lines up with what you heard. Bluetooth headphones add too much delay for this, so use wired ones.
 
@@ -68,7 +69,9 @@ Sessions save automatically to `Music/FM Recorder` in your home folder, as a fol
 
 ### Editing
 
-Drag across a track's waveform to highlight part of it, then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top. Right-click a track for the same commands, and to copy the highlighted part onto a new track. None of this changes the audio files.
+Drag across a track's waveform to highlight part of it, then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. None of this changes the audio files.
+
+Right-click a track's name to duplicate it, give it a colour or move it up or down. You can also drag the name to move the track.
 
 ### Notes
 
@@ -104,7 +107,7 @@ Both front-ends pick a device whose name contains `FM-1`, `FM1`, `VAVE` or `SINC
 ## Limits
 
 - macOS only. The command-line tool records audio but not notes.
-- No undo and no metronome. The grid is always 4/4.
+- No metronome. The grid is always 4/4.
 - One note can be selected at a time, and quantize applies to a whole track.
 - A recording stops at 4 GB, about 4 hours of 24-bit stereo at 48 kHz.
 
