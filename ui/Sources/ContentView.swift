@@ -21,10 +21,11 @@ struct ContentView: View {
         }
         .frame(minWidth: 1100, minHeight: 440)
         .navigationTitle(model.sessionName)
-        // The Delete key removes the selected note, unless a name is being typed.
+        // The Delete key removes the selected note or the highlighted part of
+        // a clip, unless a name is being typed.
         .background {
-            Button("Delete Note", action: model.deleteSelectedNote)
-                .keyboardShortcut(model.isEditingText || model.selectedNote == nil
+            Button("Delete", action: model.deleteSelection)
+                .keyboardShortcut(model.isEditingText || !model.canDelete
                                   ? nil : KeyboardShortcut(.delete, modifiers: []))
                 .opacity(0)
                 .accessibilityHidden(true)

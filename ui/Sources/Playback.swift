@@ -1,27 +1,33 @@
 import AVFoundation
 
-/// What the mixer needs to know about a track.
+/// What the mixer needs to know about a clip.
 struct MixTrack: Sendable {
     let id: UUID
     let url: URL
+    /// Where the clip starts on the timeline.
     let offset: TimeInterval
+    /// The part of the file the clip plays: where it starts, and how long it is.
+    let start: TimeInterval
+    let length: TimeInterval
     let volume: Float
 }
 
 enum Mixing {
-    /// Queues the part of `file` that lies at or after `position` on the
-    /// timeline. Returns false if the track has already ended by then.
-    static func schedule(_ file: AVAudioFile, on player: AVAudioPlayerNode,
-                         offset: TimeInterval, from position: TimeInterval) -> Bool {
+    /// Queues the part of a clip that lies at or after `position` on the
+    /// timeline. Returns false if the clip has already ended by then.
+    static func schedule(_ file: AVAudioFile, for track: MixTrack, on player: AVAudioPlayerNode,
+                         from position: TimeInterval) -> Bool {
         let rate = file.processingFormat.sampleRate
-        let startFrame = max(0, AVAudioFramePosition(((position - offset) * rate).rounded()))
-        guard startFrame < file.length else { return false }
+        let first = max(0, AVAudioFramePosition((track.start * rate).rounded()))
+        let last = min(file.length, AVAudioFramePosition(((track.start + track.length) * rate).rounded()))
+        let startFrame = first + max(0, AVAudioFramePosition(((position - track.offset) * rate).rounded()))
+        guard startFrame < last else { return false }
 
-        // A track that begins later than `position` waits on the player's own clock.
-        let delay = max(0, offset - position)
+        // A clip that begins later than `position` waits on the player's own clock.
+        let delay = max(0, track.offset - position)
         let when = delay > 0 ? AVAudioTime(sampleTime: AVAudioFramePosition((delay * rate).rounded()), atRate: rate) : nil
         player.scheduleSegment(file, startingFrame: startFrame,
-                               frameCount: AVAudioFrameCount(file.length - startFrame), at: when)
+                               frameCount: AVAudioFrameCount(last - startFrame), at: when)
         return true
     }
 
@@ -30,9 +36,7 @@ enum Mixing {
     static func export(_ tracks: [MixTrack], to url: URL) throws -> Float {
         let files = try tracks.map { try AVAudioFile(forReading: $0.url) }
         let rate = files.map(\.processingFormat.sampleRate).max() ?? 48000
-        let end = zip(tracks, files)
-            .map { $0.offset + Double($1.length) / $1.processingFormat.sampleRate }
-            .max() ?? 0
+        let end = tracks.map { $0.offset + $0.length }.max() ?? 0
         guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -49,7 +53,7 @@ enum Mixing {
         }
         try engine.start()
         for ((track, file), player) in zip(zip(tracks, files), players) {
-            if schedule(file, on: player, offset: track.offset, from: 0) { player.play() }
+            if schedule(file, for: track, on: player, from: 0) { player.play() }
         }
 
         let settings: [String: Any] = [
@@ -135,7 +139,7 @@ final class Playback {
         }
         let when = AVAudioTime(hostTime: hostTime)
         for (player, file, track) in pending {
-            if Mixing.schedule(file, on: player, offset: track.offset, from: position) {
+            if Mixing.schedule(file, for: track, on: player, from: position) {
                 player.play(at: when)
             }
         }
