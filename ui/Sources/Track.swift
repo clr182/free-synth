@@ -1,0 +1,173 @@
+import AVFoundation
+import SwiftUI
+
+/// A note that was played: which key, how hard, and when.
+struct Note: Codable, Identifiable, Hashable {
+    var id = UUID()
+    /// MIDI note number: 60 is middle C.
+    var pitch: Int
+    /// How hard the key was struck, 1 to 127.
+    var velocity: Int
+    /// Seconds from the start of the track's audio.
+    var start: TimeInterval
+    var duration: TimeInterval
+    var channel: Int = 0
+
+    var end: TimeInterval { start + duration }
+
+    /// "C4", "F♯2" and so on, with middle C as C4.
+    static func name(of pitch: Int) -> String {
+        let names = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
+        return "\(names[pitch % 12])\(pitch / 12 - 1)"
+    }
+
+    static func isBlackKey(_ pitch: Int) -> Bool {
+        [1, 3, 6, 8, 10].contains(pitch % 12)
+    }
+}
+
+/// Anything else the synth sent while playing (sustain pedal, pitch bend,
+/// patch changes). Kept so a re-recording reproduces it, but not editable.
+struct ControlEvent: Codable, Hashable {
+    var time: TimeInterval
+    var status: UInt8
+    var data1: UInt8
+    var data2: UInt8
+}
+
+/// One recording on the timeline: a WAV file plus where it sits and how it's mixed.
+@MainActor
+final class Track: ObservableObject, Identifiable {
+    let id: UUID
+    /// The audio file. Replaced when the track is re-recorded from its notes.
+    @Published var url: URL
+
+    @Published var name: String { didSet { if name != oldValue { onChange?() } } }
+    /// Where the audio starts on the timeline, in seconds.
+    @Published var offset: TimeInterval { didSet { if offset != oldValue { onChange?() } } }
+    /// Linear volume: 1 is unchanged, 2 is twice as loud.
+    @Published var gain: Float { didSet { if gain != oldValue { onChange?() } } }
+    @Published var muted: Bool { didSet { if muted != oldValue { onChange?() } } }
+    @Published var soloed: Bool { didSet { if soloed != oldValue { onChange?() } } }
+
+    /// Waveform overview: the loudest sample in each 1/100 s. Grows while recording.
+    @Published var peaks: [Float] = []
+    @Published var duration: TimeInterval = 0
+    @Published var isRecording = false
+
+    /// The notes played while this track was recorded, if the synth sent them.
+    @Published var notes: [Note] = []
+    var controls: [ControlEvent] = []
+    /// True once notes have been edited, until the audio is re-recorded from them.
+    @Published var notesStale = false
+
+    /// Called when anything that is saved or mixed changes.
+    var onChange: (() -> Void)?
+
+    var end: TimeInterval { offset + duration }
+
+    init(id: UUID = UUID(), url: URL, name: String, offset: TimeInterval,
+         gain: Float = 1, muted: Bool = false, soloed: Bool = false) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.offset = offset
+        self.gain = gain
+        self.muted = muted
+        self.soloed = soloed
+    }
+}
+
+/// How a track is stored in session.json.
+struct TrackRecord: Codable {
+    var id: UUID
+    var name: String
+    var file: String
+    var offset: Double
+    var gain: Float
+    var muted: Bool
+    var soloed: Bool
+    // Optional so sessions saved before notes existed still open.
+    var notes: [Note]?
+    var controls: [ControlEvent]?
+    var notesStale: Bool?
+}
+
+struct SessionFile: Codable {
+    var version = 1
+    var tracks: [TrackRecord]
+    // Optional so sessions saved before the grid existed still open.
+    var tempo: Double?
+    var grid: GridStep?
+}
+
+/// The spacing of the grid that notes snap to, as a fraction of a 4/4 bar.
+enum GridStep: String, Codable, CaseIterable, Identifiable {
+    case off, quarter, eighth, sixteenth, thirtySecond, eighthTriplet, sixteenthTriplet
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .quarter: return "1/4"
+        case .eighth: return "1/8"
+        case .sixteenth: return "1/16"
+        case .thirtySecond: return "1/32"
+        case .eighthTriplet: return "1/8 triplet"
+        case .sixteenthTriplet: return "1/16 triplet"
+        }
+    }
+
+    /// How many grid lines fall in one beat (a quarter note). Nil when the grid is off.
+    var stepsPerBeat: Int? {
+        switch self {
+        case .off: return nil
+        case .quarter: return 1
+        case .eighth: return 2
+        case .sixteenth: return 4
+        case .thirtySecond: return 8
+        case .eighthTriplet: return 3
+        case .sixteenthTriplet: return 6
+        }
+    }
+}
+
+enum Waveform {
+    static let peaksPerSecond = Double(FMR_PEAKS_PER_SECOND)
+
+    /// Reads a whole audio file and reduces it to the same overview the
+    /// recording engine produces live. Safe to call off the main thread.
+    nonisolated static func load(_ url: URL) throws -> (peaks: [Float], duration: TimeInterval) {
+        let file = try AVAudioFile(forReading: url)
+        let format = file.processingFormat
+        let framesPerPeak = max(1, Int((format.sampleRate / peaksPerSecond).rounded()))
+        let chunk: AVAudioFrameCount = 65536
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+
+        var peaks: [Float] = []
+        peaks.reserveCapacity(Int(file.length) / framesPerPeak + 1)
+        var slicePeak: Float = 0
+        var sliceFrames = 0
+
+        while file.framePosition < file.length {
+            try file.read(into: buffer, frameCount: chunk)
+            let frames = Int(buffer.frameLength)
+            guard frames > 0, let channels = buffer.floatChannelData else { break }
+            for frame in 0..<frames {
+                for channel in 0..<Int(format.channelCount) {
+                    slicePeak = max(slicePeak, abs(channels[channel][frame]))
+                }
+                sliceFrames += 1
+                if sliceFrames == framesPerPeak {
+                    peaks.append(slicePeak)
+                    slicePeak = 0
+                    sliceFrames = 0
+                }
+            }
+        }
+        return (peaks, Double(file.length) / format.sampleRate)
+    }
+}
