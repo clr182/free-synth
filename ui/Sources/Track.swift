@@ -61,6 +61,8 @@ final class Track: ObservableObject, Identifiable {
     @Published var gain: Float { didSet { if gain != oldValue { onChange?() } } }
     @Published var muted: Bool { didSet { if muted != oldValue { onChange?() } } }
     @Published var soloed: Bool { didSet { if soloed != oldValue { onChange?() } } }
+    /// The row's colour, as a place in `TrackColor.palette`. Nil is the standard blue.
+    @Published var color: Int? { didSet { if color != oldValue { onChange?() } } }
 
     /// Waveform overview: the loudest sample in each 1/100 s. Grows while recording.
     @Published var peaks: [Float] = []
@@ -79,7 +81,7 @@ final class Track: ObservableObject, Identifiable {
     var end: TimeInterval { offset + duration }
 
     init(id: UUID = UUID(), lane: UUID? = nil, url: URL, name: String, offset: TimeInterval,
-         gain: Float = 1, muted: Bool = false, soloed: Bool = false) {
+         gain: Float = 1, muted: Bool = false, soloed: Bool = false, color: Int? = nil) {
         self.id = id
         self.lane = lane ?? id
         self.url = url
@@ -88,6 +90,7 @@ final class Track: ObservableObject, Identifiable {
         self.gain = gain
         self.muted = muted
         self.soloed = soloed
+        self.color = color
     }
 }
 
@@ -110,6 +113,18 @@ struct TrackRecord: Codable {
     var lane: UUID?
     var sourceStart: Double?
     var length: Double?
+    var color: Int?
+}
+
+/// The colours a track can be given.
+enum TrackColor {
+    static let names = ["Orange", "Yellow", "Green", "Teal", "Indigo", "Purple", "Pink", "Grey"]
+    static let palette: [Color] = [.orange, .yellow, .green, .teal, .indigo, .purple, .pink, .gray]
+
+    static func color(_ index: Int?) -> Color {
+        guard let index, palette.indices.contains(index) else { return .accentColor }
+        return palette[index]
+    }
 }
 
 /// A row of the timeline and the clips on it.

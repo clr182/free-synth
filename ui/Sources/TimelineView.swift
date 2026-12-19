@@ -111,6 +111,8 @@ private struct TrackHeader: View {
     @State private var editing = false
     @State private var draft = ""
     @FocusState private var focused: Bool
+    /// How far the header has been dragged up or down to change the track's place.
+    @State private var lift: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -124,13 +126,40 @@ private struct TrackHeader: View {
                             if !isFocused { commit() }
                         }
                 } else {
-                    Text(track.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help("Double-click to rename")
-                        .onTapGesture(count: 2, perform: rename)
-                    Spacer(minLength: 0)
+                    Menu {
+                        Button {
+                            model.setColor(nil, lane: lane.id)
+                        } label: {
+                            Label { Text("Blue") } icon: { swatch(.accentColor) }
+                        }
+                        ForEach(TrackColor.palette.indices, id: \.self) { index in
+                            Button {
+                                model.setColor(index, lane: lane.id)
+                            } label: {
+                                Label { Text(TrackColor.names[index]) } icon: { swatch(TrackColor.palette[index]) }
+                            }
+                        }
+                    } label: {
+                        swatch(TrackColor.color(track.color))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Track colour")
+                    .accessibilityLabel("Colour of \(track.name)")
+
+                    // The name, and the space beside it, is also the grip for moving the track up or down.
+                    HStack(spacing: 0) {
+                        Text(track.name)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .onTapGesture(count: 2, perform: rename)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(reorder)
+                    .help("Double-click to rename. Drag up or down to move the track.")
                     Button {
                         model.toggleNotes(lane)
                     } label: {
@@ -167,7 +196,10 @@ private struct TrackHeader: View {
                     .accessibilityLabel("Solo \(track.name)")
                 Slider(value: Binding(
                     get: { track.gain },
-                    set: { value in lane.tracks.forEach { $0.gain = value } }), in: 0...2)
+                    set: { value in lane.tracks.forEach { $0.gain = value } }), in: 0...2,
+                       onEditingChanged: { editing in
+                           if editing { model.checkpoint("Change Volume") }
+                       })
                     .controlSize(.small)
                     .help("Volume. The middle leaves the track as recorded.")
                     .accessibilityLabel("Volume of \(track.name)")
@@ -176,8 +208,25 @@ private struct TrackHeader: View {
         }
         .padding(.horizontal, 12)
         .frame(maxHeight: .infinity)
+        .background(lift == 0 ? Color.clear : Color(nsColor: .controlBackgroundColor))
+        .offset(y: lift)
+        .zIndex(lift == 0 ? 0 : 1)
         .contextMenu {
             Button("Rename", action: rename)
+            Menu("Colour") {
+                Button("Blue") { model.setColor(nil, lane: lane.id) }
+                ForEach(TrackColor.palette.indices, id: \.self) { index in
+                    Button(TrackColor.names[index]) { model.setColor(index, lane: lane.id) }
+                }
+            }
+            Button("Duplicate Track") { model.duplicateLane(lane.id) }
+                .disabled(track.isRecording)
+            Divider()
+            Button("Move Up") { model.moveLane(lane.id, by: -1) }
+                .disabled(model.lanes.first?.id == lane.id)
+            Button("Move Down") { model.moveLane(lane.id, by: 1) }
+                .disabled(model.lanes.last?.id == lane.id)
+            Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([track.url]) }
             Divider()
             Button(lane.tracks.count == 1 ? "Move to Trash" : "Remove Track", role: .destructive) {
@@ -189,6 +238,30 @@ private struct TrackHeader: View {
 
     private var noteCount: Int { model.rollTrack(in: lane).notes.count }
 
+    /// Dragging the name up or down moves the track by as many rows as it was
+    /// dragged. Measured in window coordinates, because the header itself
+    /// moves under the pointer as it's dragged.
+    private var reorder: some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .onChanged { drag in lift = drag.translation.height }
+            .onEnded { drag in
+                let places = Int((drag.translation.height / (Layout.laneHeight + 1)).rounded())
+                lift = 0
+                if places != 0 { model.moveLane(lane.id, by: places) }
+            }
+    }
+
+    /// A small disc of a colour, as an image, which is what menus can show.
+    private func swatch(_ color: Color) -> Image {
+        let image = NSImage(size: NSSize(width: 11, height: 11), flipped: false) { rect in
+            NSColor(color).setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)).fill()
+            return true
+        }
+        image.isTemplate = false
+        return Image(nsImage: image)
+    }
+
     private func rename() {
         draft = track.name
         editing = true
@@ -199,7 +272,7 @@ private struct TrackHeader: View {
     private func commit() {
         guard editing else { return }
         let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty { lane.tracks.forEach { $0.name = name } }
+        model.rename(lane: lane.id, to: name)
         editing = false
         model.isEditingText = false
     }
@@ -211,8 +284,8 @@ private struct TrackHeader: View {
 ///
 /// The row handles the pointer for all of them: a click moves the playhead
 /// and picks the clip under it, a double-click highlights the whole clip, a
-/// drag on the bar along a clip's top moves the clip, and a drag across its
-/// waveform highlights that stretch.
+/// drag on the bar along a clip's top moves the clip, a drag on either end
+/// of a clip trims it, and a drag across its waveform highlights that stretch.
 private struct LaneRow: View {
     @EnvironmentObject private var model: RecorderModel
     let lane: Lane
@@ -222,8 +295,12 @@ private struct LaneRow: View {
     private enum Action {
         case nothing
         case move(Track, from: TimeInterval, within: ClosedRange<TimeInterval>)
+        case trim(Track, from: TrimOrigin, atStart: Bool)
         case highlight(Track)
     }
+
+    /// The parts of a clip that do different things when dragged.
+    private enum Zone { case bar, start, end, waveform }
     @State private var action: Action?
     @State private var dragged = false
     /// When and where the last click landed, to tell a double-click from two clicks.
@@ -241,7 +318,16 @@ private struct LaneRow: View {
         .background(RightClickMenu(menu: menu(at:)))
         .contentShape(Rectangle())
         .gesture(pointer, including: model.phase == .idle || model.phase == .playing ? .all : .none)
-        .help("Drag across a clip to highlight part of it, or double-click to highlight all of it. Drag the bar along its top to move it. Right-click for more.")
+        .onContinuousHover { phase in
+            // Show that the ends of a clip can be dragged.
+            if case .active(let point) = phase, model.phase == .idle,
+               let zone = hit(point)?.zone, zone == .start || zone == .end {
+                NSCursor.resizeLeftRight.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+        .help("Drag across a clip to highlight part of it, or double-click to highlight all of it. Drag the bar along its top to move it, or either end to trim it. Right-click for more.")
     }
 
     /// The menu for a right-click at a point on the row. Like a click, it
@@ -264,6 +350,7 @@ private struct LaneRow: View {
         menu.autoenablesItems = false
         menu.addItem(ActionItem(onHighlight ? "Split at Highlight" : "Split at Playhead",
                                 enabled: model.canSplit(inLane: lane)) { model.split(inLane: lane) })
+        menu.addItem(ActionItem("Join Clips", enabled: model.canJoin) { model.join() })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Cut", enabled: model.canCopy) { model.cut() })
         menu.addItem(ActionItem("Copy", enabled: model.canCopy) { model.copy() })
@@ -276,14 +363,19 @@ private struct LaneRow: View {
         return menu
     }
 
-    /// The clip under a point, and whether the point is on the bar it's moved by.
-    private func hit(_ point: CGPoint) -> (track: Track, onHandle: Bool)? {
+    /// The clip under a point, and which part of the clip the point is on.
+    private func hit(_ point: CGPoint) -> (track: Track, zone: Zone)? {
         guard point.y >= Layout.clipInset, point.y <= Layout.laneHeight - Layout.clipInset else { return nil }
         for track in lane.tracks.reversed() where !track.isRecording {
             let left = CGFloat(track.offset * pps)
             let right = left + max(2, CGFloat(track.duration * pps))
             if point.x >= left, point.x <= right {
-                return (track, point.y < Layout.clipInset + Layout.handleHeight)
+                // The ends of a clip are grips for trimming it, unless the clip is too narrow to spare them.
+                if right - left >= 24 {
+                    if point.x <= left + 5 { return (track, .start) }
+                    if point.x >= right - 5 { return (track, .end) }
+                }
+                return (track, point.y < Layout.clipInset + Layout.handleHeight ? .bar : .waveform)
             }
         }
         return nil
@@ -294,23 +386,40 @@ private struct LaneRow: View {
             .onChanged { drag in
                 if action == nil {
                     if let found = hit(drag.startLocation) {
-                        // Clips stay put while playing, but can still be highlighted.
-                        action = found.onHandle
-                            ? (model.phase == .idle
-                                ? .move(found.track, from: found.track.offset, within: model.moveLimits(for: found.track))
-                                : .nothing)
-                            : .highlight(found.track)
+                        // Clips stay as they are while playing, but can still be highlighted.
+                        let idle = model.phase == .idle
+                        switch found.zone {
+                        case .waveform:
+                            action = .highlight(found.track)
+                        case .bar:
+                            action = idle ? .move(found.track, from: found.track.offset,
+                                                  within: model.moveLimits(for: found.track)) : .nothing
+                        case .start, .end:
+                            action = idle ? .trim(found.track, from: model.beginTrim(found.track),
+                                                  atStart: found.zone == .start) : .nothing
+                        }
                     } else {
                         action = .nothing
                     }
                 }
                 // A press that barely moves is a click, not a drag.
                 guard dragged || abs(drag.translation.width) > 3 else { return }
-                dragged = true
+                if !dragged {
+                    dragged = true
+                    switch action {
+                    case .move: model.checkpoint("Move Clip")
+                    case .trim: model.checkpoint("Trim Clip")
+                    default: break
+                    }
+                }
+                let seconds = Double(drag.translation.width) / pps
                 switch action {
                 case .move(let track, let origin, let limits):
-                    let offset = origin + Double(drag.translation.width) / pps
-                    track.offset = min(limits.upperBound, max(limits.lowerBound, offset))
+                    track.offset = min(limits.upperBound, max(limits.lowerBound, origin + seconds))
+                case .trim(let track, let origin, let atStart):
+                    let end = origin.offset + origin.content.duration
+                    model.trim(track, from: origin, start: origin.offset + (atStart ? seconds : 0),
+                               end: end + (atStart ? 0 : seconds))
                 case .highlight(let track):
                     model.select(track, from: Double(drag.startLocation.x) / pps - track.offset,
                                  to: Double(drag.location.x) / pps - track.offset)
@@ -334,6 +443,8 @@ private struct LaneRow: View {
                     }
                 } else if case .highlight = action {
                     model.finishSelecting()
+                } else if case .trim(let track, _, _) = action {
+                    model.finishTrim(track)
                 }
                 action = nil
                 dragged = false
@@ -420,7 +531,7 @@ private struct ClipView: View {
     var body: some View {
         let width = max(2, CGFloat(track.duration * pps))
         let height = Layout.laneHeight - 2 * Layout.clipInset
-        let tint: Color = track.isRecording ? .red : .accentColor
+        let tint: Color = track.isRecording ? .red : TrackColor.color(track.color)
         let tiles = Int((width / Layout.tileWidth).rounded(.up))
         let shape = RoundedRectangle(cornerRadius: 4)
 
@@ -553,7 +664,7 @@ private struct NotesHeader: View {
                             }),
                         in: 1...127,
                         onEditingChanged: { editing in
-                            if !editing { model.notesEdited(track) }
+                            if editing { model.checkpoint("Change Velocity") } else { model.notesEdited(track) }
                         }
                     )
                     .controlSize(.mini)
@@ -738,6 +849,9 @@ private struct PianoRoll: View {
                 guard var current = edit else { return }
                 // A press that barely moves is a click, not a drag.
                 guard current.changed || abs(drag.translation.width) > 2 || abs(drag.translation.height) > 2 else { return }
+                if !current.changed, current.grabbed != nil {
+                    model.checkpoint(current.resizing ? "Resize Notes" : "Move Notes")
+                }
                 current.changed = true
 
                 guard let grabbed = current.grabbed else {
