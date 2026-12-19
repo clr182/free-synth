@@ -26,10 +26,10 @@ final class LiveStatus: ObservableObject {
     @Published var midiActive = false
 }
 
-/// Which note is selected in a piano roll.
+/// The notes selected in a piano roll. They are always notes of one clip.
 struct NoteSelection: Equatable {
     let trackID: UUID
-    let noteID: UUID
+    var noteIDs: Set<UUID>
 }
 
 /// A stretch of one clip that has been dragged over, in seconds from the clip's start.
@@ -83,7 +83,7 @@ final class RecorderModel: ObservableObject {
     @Published private(set) var notesShown: Set<UUID> = []
     /// The span of keys each open piano roll shows, lowest to highest.
     @Published private(set) var rollRanges: [UUID: ClosedRange<Int>] = [:]
-    @Published var selectedNote: NoteSelection?
+    @Published var selectedNotes: NoteSelection?
 
     /// The row and the clip that were last clicked, and the stretch of a clip
     /// that has been dragged over. Cut, copy, paste and split act on these.
@@ -586,7 +586,7 @@ final class RecorderModel: ObservableObject {
         }
         if let id = activeTrackID, ids.contains(id) { activeTrackID = nil }
         if let selection, ids.contains(selection.trackID) { self.selection = nil }
-        if let note = selectedNote, ids.contains(note.trackID) { selectedNote = nil }
+        if let note = selectedNotes, ids.contains(note.trackID) { selectedNotes = nil }
         let lanesLeft = Set(tracks.map(\.lane))
         notesShown.formIntersection(lanesLeft)
         if let lane = activeLane, !lanesLeft.contains(lane) { activeLane = nil }
@@ -844,8 +844,8 @@ final class RecorderModel: ObservableObject {
     func toggleNotes(_ lane: Lane) {
         if notesShown.contains(lane.id) {
             notesShown.remove(lane.id)
-            if let selected = selectedNote, lane.tracks.contains(where: { $0.id == selected.trackID }) {
-                selectedNote = nil
+            if let selected = selectedNotes, lane.tracks.contains(where: { $0.id == selected.trackID }) {
+                selectedNotes = nil
             }
         } else {
             let track = rollTrack(in: lane)
@@ -911,17 +911,32 @@ final class RecorderModel: ObservableObject {
         let note = Note(pitch: pitch, velocity: 90, start: snap(start, in: track, free: free, down: true),
                         duration: length)
         track.notes.append(note)
-        selectedNote = NoteSelection(trackID: track.id, noteID: note.id)
+        selectNotes([note.id], in: track)
         audition(note)
         notesEdited(track)
     }
 
-    func deleteSelectedNote() {
-        guard phase == .idle, let selection = selectedNote,
+    func deleteSelectedNotes() {
+        guard phase == .idle, let selection = selectedNotes,
               let track = tracks.first(where: { $0.id == selection.trackID }) else { return }
-        track.notes.removeAll { $0.id == selection.noteID }
-        selectedNote = nil
+        track.notes.removeAll { selection.noteIDs.contains($0.id) }
+        selectedNotes = nil
         notesEdited(track)
+    }
+
+    /// Makes these the selected notes. Selecting notes drops any highlight
+    /// on a clip, so the Delete key only ever has one thing to remove.
+    func selectNotes(_ ids: Set<UUID>, in track: Track) {
+        let wanted = ids.isEmpty ? nil : NoteSelection(trackID: track.id, noteIDs: ids)
+        if wanted != selectedNotes { selectedNotes = wanted }
+        if wanted != nil, selection != nil { selection = nil }
+    }
+
+    /// Changes several notes of a clip in one go.
+    func updateNotes(_ ids: Set<UUID>, in track: Track, _ change: (inout Note) -> Void) {
+        var notes = track.notes
+        for index in notes.indices where ids.contains(notes[index].id) { change(&notes[index]) }
+        if notes != track.notes { track.notes = notes }
     }
 
     /// Plays one note on the synth for a moment, so an edit can be heard.
@@ -985,9 +1000,9 @@ final class RecorderModel: ObservableObject {
     private func crosses(_ track: Track, _ position: TimeInterval) -> Bool {
         !track.isRecording && position >= track.offset + 0.01 && position <= track.end - 0.01
     }
-    var canSelectAll: Bool { canEdit && track(activeTrackID) != nil }
+    var canSelectAll: Bool { canEdit && (track(activeTrackID) != nil || selectedNotes != nil) }
     /// Whether the Delete key has something to remove: a note, or a stretch of a clip.
-    var canDelete: Bool { (phase == .idle && selectedNote != nil) || (canEdit && selection != nil) }
+    var canDelete: Bool { (phase == .idle && selectedNotes != nil) || (canEdit && selection != nil) }
 
     private func activate(_ track: Track) {
         activeLane = track.lane
@@ -1001,9 +1016,9 @@ final class RecorderModel: ObservableObject {
         laneFocus[track.lane] = track.id
         rollRanges[track.id] = Self.keyRange(for: track.notes)
         // A note selected in another clip of the row is now out of sight.
-        if let selected = selectedNote, selected.trackID != track.id,
+        if let selected = selectedNotes, selected.trackID != track.id,
            self.track(selected.trackID)?.lane == track.lane {
-            selectedNote = nil
+            selectedNotes = nil
         }
     }
 
@@ -1023,6 +1038,7 @@ final class RecorderModel: ObservableObject {
         activeTrackID = track?.id
         if let track { focus(track) }
         if selection != nil { selection = nil }
+        if selectedNotes != nil { selectedNotes = nil }
     }
 
     /// Highlights a stretch of a clip, given in seconds from the clip's start.
@@ -1033,7 +1049,7 @@ final class RecorderModel: ObservableObject {
         if activeLane != track.lane { activeLane = track.lane }
         if activeTrackID != track.id { activeTrackID = track.id }
         focus(track)
-        if selectedNote != nil { selectedNote = nil }
+        if selectedNotes != nil { selectedNotes = nil }
         let range = end - start >= 0.01 ? RangeSelection(trackID: track.id, start: start, end: end) : nil
         if range != selection { selection = range }
     }
@@ -1044,17 +1060,21 @@ final class RecorderModel: ObservableObject {
         live.position = track.offset + selection.start
     }
 
-    /// Highlights the whole of the clip that was last clicked.
+    /// Selects every note of the clip whose notes are being worked on, or
+    /// failing that highlights the whole of the clip that was last clicked.
     func selectAll() {
-        guard let track = track(activeTrackID) else { return }
-        selectWhole(track)
+        if let notes = selectedNotes, let track = track(notes.trackID) {
+            selectNotes(Set(track.notes.map(\.id)), in: track)
+        } else if let track = track(activeTrackID) {
+            selectWhole(track)
+        }
     }
 
     /// Highlights the whole of a clip. This is what a double-click does.
     func selectWhole(_ track: Track) {
         guard canEdit, !track.isRecording else { return }
         pick(lane: track.lane, track: track)
-        if selectedNote != nil { selectedNote = nil }
+        if selectedNotes != nil { selectedNotes = nil }
         selection = RangeSelection(trackID: track.id, start: 0, end: track.duration)
     }
 
@@ -1175,8 +1195,8 @@ final class RecorderModel: ObservableObject {
 
     /// The Delete key: removes the selected note, or else the highlighted stretch of a clip.
     func deleteSelection() {
-        if selectedNote != nil {
-            deleteSelectedNote()
+        if selectedNotes != nil {
+            deleteSelectedNotes()
             return
         }
         deleteHighlight()
@@ -1486,7 +1506,7 @@ final class RecorderModel: ObservableObject {
         notice = nil
         notesShown = []
         rollRanges = [:]
-        selectedNote = nil
+        selectedNotes = nil
         activeLane = nil
         activeTrackID = nil
         selection = nil
