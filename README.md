@@ -13,12 +13,18 @@ You need macOS 13 (12 is enough for the command-line tool), the Xcode Command Li
 
 ## Command-line tool
 
-```
-make
-./fmrec
-```
+Build it with `make`, which produces the `fmrec` binary in the project folder.
 
-Play, then press Enter to stop. The recording is saved to `recordings/fm1-<date>-<time>.wav` as 24-bit PCM.
+### Quick start
+
+1. Connect the FM-1 to the Mac over USB-C and switch it on.
+2. Run `./fmrec`.
+3. Play. A live level meter shows the incoming signal.
+4. Press Enter to stop.
+
+The recording is saved to `recordings/fm1-<date>-<time>.wav` as 24-bit PCM, at the sample rate and channel count the synth reports.
+
+### Usage
 
 ```
 fmrec [options] [output.wav]
