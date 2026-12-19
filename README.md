@@ -1,31 +1,19 @@
 # fmrec
 
-A small recorder for the M-VAVE FM-1 synth on macOS. It captures the synth's USB audio and saves it as a WAV file.
+Record the M-VAVE FM-1 synth on macOS over USB. Two front-ends share one recording engine:
 
-It comes in two forms that share one recording engine:
+- `fmrec`, a command-line tool that saves a WAV file
+- FM Recorder, a multitrack Mac app that also captures the notes you play so you can edit them
 
-- `fmrec`, a command-line tool
-- FM Recorder, a Mac app that records to tracks on a timeline, in the manner of Audacity, and captures the notes you play so you can edit them
+Both work with any other macOS audio input as well.
 
-Both also work with any other macOS audio input, such as an audio interface.
+![FM Recorder with three tracks on its timeline](docs/tracks.png)
 
-## Requirements
-
-- macOS 12 or later for the command-line tool, macOS 13 or later for the app
-- Xcode Command Line Tools (`xcode-select --install`)
-- A USB-C cable that carries data, not a charge-only one
-
-There are no other dependencies. The program uses the system's CoreAudio frameworks.
+You need macOS 13 (12 is enough for the command-line tool), the Xcode Command Line Tools (`xcode-select --install`), and a USB-C cable that carries data. There are no other dependencies.
 
 ## Command-line tool
 
-### Build
-
-```
-make
-```
-
-This produces the `fmrec` binary in the project folder.
+Build it with `make`, which produces the `fmrec` binary in the project folder.
 
 ### Quick start
 
@@ -50,68 +38,40 @@ fmrec [options] [output.wav]
 | `-w`, `--wait` | Start recording at the first sound instead of immediately |
 | `--threshold <dB>` | Level that counts as sound for `--wait` (default `-50`) |
 | `-b`, `--bits <16\|24>` | Bit depth (default `24`) |
-| `-h`, `--help` | Show help |
 
-Without `--time`, recording runs until you press Enter or Ctrl+C.
-
-#### Examples
-
-Record until Enter, to a file you name:
-
-```
-./fmrec bass-patch.wav
-```
-
-Capture a single patch with no leading silence, stopping 8 seconds after the first note:
-
-```
-./fmrec -w -t 8 epiano.wav
-```
-
-Record from a different input, such as an audio interface:
-
-```
-./fmrec --list
-./fmrec -d "Scarlett"
-```
+For example, `./fmrec -w -t 8 epiano.wav` records 8 seconds starting at the first note.
 
 ## Mac app
-
-FM Recorder is a small multitrack recorder. Each recording becomes a track on a timeline, and the tracks already there play along while you record the next one.
 
 ```
 cd ui
 make run
 ```
 
-This builds `ui/build/FM Recorder.app` and opens it. To keep it, drag the app into your Applications folder.
+This builds and opens `ui/build/FM Recorder.app`. The first time you record, macOS asks for microphone access. Allow it: macOS treats a USB synth as a microphone.
 
-### Recording and playing
+Each recording becomes a track, and the tracks already there play along while you record the next one.
 
 | Action | How |
 | --- | --- |
-| Record a new track | The record button, or R. Recording starts at the playhead. |
-| Play or stop | The play button, or Space. Space also stops a recording. |
-| Move the playhead | Click anywhere on the timeline. Return jumps back to the start. |
-| Zoom | The magnifier buttons, or ⌘= and ⌘−. |
+| Record a new track at the playhead | The record button, or R |
+| Play or stop | Space |
+| Move the playhead | Click the timeline. Return goes back to the start. |
+| Zoom | ⌘= and ⌘− |
+| Move a track in time | Drag its waveform |
+| Rename a track | Double-click its name |
+| Mute, solo, volume | M, S and the slider on each track |
+| Delete a track | The trash button. The audio file goes to the Trash. |
 
-The synth is selected automatically when it's connected. Use the Input menu to record something else. "Start at first sound" waits for a note before recording, so a track has no leading silence.
+A new track is shifted to make up for the delay your Mac reports, so it lines up with what you heard. Bluetooth headphones add too much delay for this, so use wired ones.
 
-### Tracks
-
-Each track has a mute button (M), a solo button (S), and a volume slider whose middle position leaves the track as recorded.
-
-- Drag a track's waveform left or right to move it earlier or later.
-- Double-click a track's name to rename it.
-- The trash button moves the track's audio file to the Trash.
-
-When you record over existing tracks, the app shifts the new track to make up for the delay your Mac and synth report, so it lines up with what you heard. If a track still sounds early or late, drag it into place. Bluetooth headphones add a long delay, so wired headphones or speakers work better for recording.
+Sessions save automatically to `Music/FM Recorder` in your home folder, as a folder of WAV files and a `session.json`. The File menu opens and creates sessions, imports audio files as tracks, and exports the mix as one stereo WAV.
 
 ### Notes
 
-If the synth sends MIDI over USB, the app records which keys you played alongside the audio. The FM-1 appears under "Notes from" and is chosen automatically. The dot beside that menu lights up, with the note's name, whenever the synth sends a note, so you can check it's being heard before you record.
+![The piano roll open under a track, with one note selected](docs/notes.png)
 
-After a recording that captured notes, a piano roll opens under the track. The piano-keys button on any track shows or hides it.
+If the synth sends MIDI over USB, the app records the keys you play along with the audio. The piano-keys button on a track shows them in a piano roll.
 
 | Action | How |
 | --- | --- |
@@ -119,80 +79,38 @@ After a recording that captured notes, a piano roll opens under the track. The p
 | Make a note longer or shorter | Drag its right-hand end |
 | Add a note | Double-click empty space |
 | Delete a note | Click it, then press Delete |
-| Change how hard a note is struck | Click it, then use the velocity slider on the left |
+| Change how hard a note is struck | Click it, then use the velocity slider |
 
-Clicking or moving a note plays it on the synth so you can hear the pitch.
+- **Grid:** notes snap to the grid set by the tempo and the Grid menu (1/4 to 1/32, plus triplets). Hold Command while dragging to place a note freely.
+- **Quantize** moves the start of every note in the track to its nearest grid line.
+- **Re-record:** editing notes doesn't change the recorded audio. Re-record plays the edited notes into the synth and replaces the track's audio with what the synth plays. Space cancels and keeps the old audio.
 
-#### Grid and quantize
-
-The tempo and Grid menu at the top of the window set a grid, drawn as vertical lines in the piano roll: bars strongest, then beats, then grid steps. Bars are counted in 4/4 from the start of the timeline.
-
-- **Snap:** notes snap to the grid when you move, resize or add them. Hold Command while dragging to place a note freely. Set Grid to Off to turn snapping off.
-- **Quantize:** the Quantize button beside a piano roll moves the start of every note in that track to its nearest grid line. Note lengths stay as they are.
-- **Tempo:** use the stepper, or double-click the number to type a value from 30 to 300.
-
-The grid choices are 1/4, 1/8, 1/16, 1/32, and 1/8 and 1/16 triplets. Tempo and grid are saved with the session.
-
-The app has no metronome, so the grid only matches a recording that was played at the tempo you set, starting on a beat. "Start at first sound" helps with the second part: the track then begins on your first note.
-
-Editing notes does not change the recorded audio. Notes turn orange once edited, and **Re-record** plays them back into the synth and replaces the track's audio with what the synth plays. The old audio file goes to the Trash. While re-recording:
-
-- Leave the synth on the patch you want; the app records whatever it plays.
-- Space cancels and keeps the audio the track had.
-- If the synth makes no sound, the track keeps its audio and the app says so.
-
-Sustain pedal, pitch bend and patch-change messages are recorded and sent back on a re-record, but can't be edited.
-
-### Sessions
-
-A session is a folder holding one WAV file per track and a `session.json` that records where each track sits, how it's mixed, and its notes. Sessions save automatically and live in `Music/FM Recorder` in your home folder unless you choose somewhere else.
-
-The File menu has:
-
-- **New Session** and **Open Session**
-- **Import Audio**, which copies audio files into the session as new tracks at the playhead
-- **Export Mix**, which writes every audible track into one stereo 24-bit WAV
-
-### Permission
-
-The first time you record, macOS asks whether FM Recorder may use the microphone. Allow it: macOS treats every audio input, a USB synth included, as a microphone. Because the app is signed locally, macOS may ask again after you rebuild it.
+There is no metronome, so the grid only matches a take that was played at the tempo you set.
 
 ## How the synth is found
 
-With no `-d` option, `fmrec` picks an input in this order. The app picks its default input the same way.
-
-1. A device whose name contains `FM-1`, `FM1`, `VAVE` or `SINCO`.
-2. The only USB audio input, if exactly one is connected.
-
-It never falls back to a microphone. If the synth isn't found, it prints the available inputs and exits.
+Both front-ends pick a device whose name contains `FM-1`, `FM1`, `VAVE` or `SINCO`, or failing that the only USB audio input. They never fall back to a microphone. To record something else, use `-d` or the app's Input menu.
 
 ## Troubleshooting
 
-**"couldn't find the FM-1"**
-Check the cable carries data and the synth is on, then run `./fmrec --list`. If the synth is listed under a name `fmrec` doesn't recognise, pass it with `-d`. If it isn't listed at all, your firmware may not send audio over USB. In that case, connect the synth's headphone output to an audio interface and record that input with `-d`.
+- **"couldn't find the FM-1":** check the cable carries data, then run `./fmrec --list`. If the synth is listed under another name, pass it with `-d`. If it isn't listed, its firmware may not send audio over USB, so record its headphone output through an audio interface instead.
+- **The recording is silent:** allow your terminal app under System Settings > Privacy & Security > Microphone, then restart it.
+- **The signal clipped:** turn the synth's volume down and record again.
 
-**"the recording is pure silence"**
-macOS blocks audio input for apps without microphone permission. Allow your terminal app (Terminal, iTerm, VS Code) under System Settings > Privacy & Security > Microphone, then restart it. Also check the synth's volume.
+## Limits
 
-**"the signal clipped"**
-Turn the synth's volume down and record again. The meter shows `CLIP` as soon as it happens.
+- macOS only. The command-line tool records audio but not notes.
+- No undo, no metronome, and no cutting or splitting of tracks. The grid is always 4/4.
+- One note can be selected at a time, and quantize applies to a whole track.
+- A recording stops at 4 GB, about 4 hours of 24-bit stereo at 48 kHz.
 
 ## Project layout
 
 | Path | What it is |
 | --- | --- |
-| `recorder.h`, `recorder.cpp` | The recording engine: device discovery, capture, and WAV writing |
+| `recorder.h`, `recorder.cpp` | The recording engine: device discovery, capture and WAV writing |
 | `main.cpp` | The command-line tool |
-| `ui/` | The Mac app, written in SwiftUI. It records through the same engine, plays tracks back with AVAudioEngine, and handles notes with CoreMIDI |
-
-## Limits
-
-- macOS only.
-- The command-line tool records audio only. Notes are recorded by the app.
-- Only one note can be selected at a time, and quantize always applies to a whole track.
-- There is no metronome, and the grid is always 4/4.
-- The app has no undo, and no cutting or splitting of tracks. A deleted track's file goes to the Trash, so it can be recovered from there.
-- A recording stops when the WAV file reaches 4 GB, which is about 4 hours of 24-bit stereo at 48 kHz.
+| `ui/` | The Mac app, in SwiftUI, with AVAudioEngine for playback and CoreMIDI for notes |
 
 ## License
 
