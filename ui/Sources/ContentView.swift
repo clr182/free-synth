@@ -81,6 +81,28 @@ private struct TransportBar: View {
             }
             .controlSize(.large)
 
+            HStack(spacing: 4) {
+                Toggle(isOn: Binding(get: { model.looping }, set: { _ in model.toggleLoop() })) {
+                    Image(systemName: "repeat")
+                }
+                .keyboardShortcut(key("l"))
+                .help("Loop: keep playing the highlighted stretch, or one dragged out on the ruler (L)")
+                .accessibilityLabel("Loop")
+                Toggle(isOn: $model.metronome) {
+                    Image(systemName: "metronome")
+                }
+                .keyboardShortcut(key("c"))
+                .help("Metronome: a click on every beat while playing and recording (C)")
+                .accessibilityLabel("Metronome")
+                Toggle(isOn: $model.countIn) {
+                    Image(systemName: "4.circle")
+                }
+                .help("Count-in: one bar of clicks before a recording starts")
+                .accessibilityLabel("Count-in")
+            }
+            .toggleStyle(.button)
+            .disabled(capturing)
+
             Text(clock)
                 .font(.system(size: 30, weight: .light, design: .rounded))
                 .monospacedDigit()
@@ -90,6 +112,7 @@ private struct TransportBar: View {
                 .font(.callout)
                 .foregroundStyle(capturing && !model.waiting ? Color.red : Color.secondary)
                 .lineLimit(1)
+                .help(status)
 
             Spacer(minLength: 12)
 
@@ -104,7 +127,7 @@ private struct TransportBar: View {
             .help("Notes snap to this grid when you move them, and Quantize moves them onto it. Hold Command while dragging to place a note freely.")
 
             LevelMeter(level: live.level, clipped: live.clipped, active: capturing)
-                .frame(width: 200)
+                .frame(width: 170)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -118,7 +141,7 @@ private struct TransportBar: View {
     private var status: String {
         switch model.phase {
         case .recording:
-            return model.waiting ? "Waiting for sound…" : "Recording"
+            return model.waiting ? "Waiting for sound…" : model.gettingReady ? "Get ready…" : "Recording"
         case .rendering:
             return "Re-recording from notes… Space cancels"
         case .playing:
@@ -126,7 +149,7 @@ private struct TransportBar: View {
         case .idle:
             if model.isExporting { return "Exporting…" }
             guard let device = model.selectedDevice else {
-                return "Connect the FM-1 over USB-C, or choose another input."
+                return "Connect the FM-1, or choose an input."
             }
             let layout = device.channels == 1 ? "Mono" : device.channels == 2 ? "Stereo" : "\(device.channels) channels"
             let rate = (device.sampleRate / 1000).formatted(.number.precision(.fractionLength(0...1)))
