@@ -58,6 +58,8 @@ Each recording becomes a track, and the tracks already there play along while yo
 | Play or stop | Space |
 | Move the playhead | Click the timeline. Return goes back to the start. |
 | Zoom | ⌘= and ⌘− |
+| Loop a stretch | Drag along the ruler, or highlight and press L |
+| Metronome | C. The button beside it adds a one-bar count-in before recording. |
 | Rename a track | Double-click its name |
 | Mute, solo, volume | M, S and the slider on each track |
 | Delete a track | The trash button. The audio file goes to the Trash when you quit. |
@@ -69,7 +71,7 @@ Sessions save automatically to `Music/FM Recorder` in your home folder, as a fol
 
 ### Editing
 
-Drag across a track's waveform to highlight part of it, and keep dragging over the tracks above or below to highlight them too. Then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. None of this changes the audio files.
+Drag across a track's waveform to highlight part of it, and keep dragging over the tracks above or below to highlight them too. Then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. With a stretch of one track highlighted, right-click and choose Record over Highlight to replace just that stretch. None of this changes the audio files.
 
 Right-click a track's name to duplicate it, give it a colour or move it up or down. You can also drag the name to move the track. The + Track button, or a right-click on the timeline, adds an empty track; a recording goes onto an empty track if you clicked it last.
 
@@ -92,7 +94,7 @@ If the synth sends MIDI over USB, the app records the keys you play along with t
 - **Quantize** moves the start of every note in the track to its nearest grid line.
 - **Re-record:** editing notes doesn't change the recorded audio. Re-record plays the edited notes into the synth and replaces the track's audio with what the synth plays. Space cancels and keeps the old audio.
 
-There is no metronome, so the grid only matches a take that was played at the tempo you set.
+The grid matches a take that was played to the metronome at the tempo you set. Clips snap to the grid as well when moved or trimmed; hold Command to place them freely, or set Grid to Off. Right-click the ruler to count in bars and beats.
 
 ## How the synth is found
 
@@ -107,7 +109,7 @@ Both front-ends pick a device whose name contains `FM-1`, `FM1`, `VAVE` or `SINC
 ## Limits
 
 - macOS only. The command-line tool records audio but not notes.
-- No metronome. The grid is always 4/4.
+- The grid and the metronome are always 4/4.
 - One note can be selected at a time, and quantize applies to a whole track.
 - A recording stops at 4 GB, about 4 hours of 24-bit stereo at 48 kHz.
 
