@@ -61,7 +61,8 @@ Each recording becomes a track, and the tracks already there play along while yo
 | Loop a stretch | Drag along the ruler, or highlight and press L |
 | Metronome | C. The button beside it adds a one-bar count-in before recording. |
 | Rename a track | Double-click its name |
-| Mute, solo, volume | M, S and the slider on each track |
+| Mute, solo, volume, pan | M, S and the two sliders on each track. The thin bar at the edge is its level. |
+| Master volume | The slider at the bottom of the window, with the mix's level beside it |
 | Delete a track | The trash button. The audio file goes to the Trash when you quit. |
 | Undo or redo | ⌘Z and ⇧⌘Z |
 
@@ -71,7 +72,7 @@ Sessions save automatically to `Music/FM Recorder` in your home folder, as a fol
 
 ### Editing
 
-Drag across a track's waveform to highlight part of it, and keep dragging over the tracks above or below to highlight them too. Then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. With a stretch of one track highlighted, right-click and choose Record over Highlight to replace just that stretch. None of this changes the audio files.
+Drag across a track's waveform to highlight part of it, and keep dragging over the tracks above or below to highlight them too. Then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. With a stretch of one track highlighted, right-click and choose Record over Highlight to replace just that stretch. The two dots on a clip's bar set a fade-in and a fade-out, and the right-click menu has Clip Gain, Normalize and Crossfade into Next Clip. None of this changes the audio files.
 
 Right-click a track's name to duplicate it, give it a colour or move it up or down. You can also drag the name to move the track. The + Track button, or a right-click on the timeline, adds an empty track; a recording goes onto an empty track if you clicked it last.
 
