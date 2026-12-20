@@ -47,6 +47,9 @@ final class Track: ObservableObject, Identifiable {
     let id: UUID
     /// The row of the timeline this clip sits on.
     let lane: UUID
+    /// True for the stand-in that keeps an empty row's name and settings.
+    /// It has no audio, and is never drawn or played.
+    let isPlaceholder: Bool
     /// The audio file. Replaced when the clip is re-recorded from its notes.
     @Published var url: URL
     /// Where in the file this clip starts, in seconds, and whether it plays
@@ -81,9 +84,11 @@ final class Track: ObservableObject, Identifiable {
     var end: TimeInterval { offset + duration }
 
     init(id: UUID = UUID(), lane: UUID? = nil, url: URL, name: String, offset: TimeInterval,
-         gain: Float = 1, muted: Bool = false, soloed: Bool = false, color: Int? = nil) {
+         gain: Float = 1, muted: Bool = false, soloed: Bool = false, color: Int? = nil,
+         placeholder: Bool = false) {
         self.id = id
         self.lane = lane ?? id
+        self.isPlaceholder = placeholder
         self.url = url
         self.name = name
         self.offset = offset
@@ -114,6 +119,8 @@ struct TrackRecord: Codable {
     var sourceStart: Double?
     var length: Double?
     var color: Int?
+    /// True for an empty row, which has no audio file.
+    var empty: Bool?
 }
 
 /// The colours a track can be given.
@@ -130,7 +137,13 @@ enum TrackColor {
 /// A row of the timeline and the clips on it.
 struct Lane: Identifiable {
     let id: UUID
+    /// The clips on the row.
     let tracks: [Track]
+    /// Everything that carries the row's name and settings: its clips, and
+    /// the stand-in that an empty row has.
+    let all: [Track]
+    /// Where the row's name and settings are read from.
+    var settings: Track { all[0] }
 }
 
 struct SessionFile: Codable {

@@ -32,11 +32,29 @@ struct NoteSelection: Equatable {
     var noteIDs: Set<UUID>
 }
 
-/// A stretch of one clip that has been dragged over, in seconds from the clip's start.
+/// A highlighted box on the timeline: a stretch of time across one or more
+/// rows. It covers whatever parts of clips lie inside it.
 struct RangeSelection: Equatable {
-    let trackID: UUID
+    /// The rows covered, from the top down.
+    var lanes: [UUID]
     var start: TimeInterval
     var end: TimeInterval
+}
+
+/// What cut and copy keep: one or more stretches of clips, and where each
+/// sat within the box they were taken from.
+struct Clipboard {
+    struct Item {
+        let content: ClipContent
+        /// Seconds after the earliest audio that was copied.
+        let delay: TimeInterval
+        /// Which of the copied rows it came from, counted from the top.
+        let row: Int
+    }
+    let items: [Item]
+
+    var duration: TimeInterval { items.map { $0.delay + $0.content.duration }.max() ?? 0 }
+    var rows: Int { (items.map(\.row).max() ?? 0) + 1 }
 }
 
 /// What a clip, or a stretch of one, is made of. This is what copy keeps, and
@@ -69,6 +87,7 @@ struct ClipState: Equatable {
     let notes: [Note]
     let controls: [ControlEvent]
     let notesStale: Bool
+    let isPlaceholder: Bool
 }
 
 /// A clip as it was when a drag on one of its ends began, and how far each end can go.
@@ -120,7 +139,7 @@ final class RecorderModel: ObservableObject {
     /// Which clip each row's piano roll shows, once one has been clicked.
     @Published private(set) var laneFocus: [UUID: UUID] = [:]
     /// What was last cut or copied.
-    @Published private(set) var clipboard: ClipContent?
+    @Published private(set) var clipboard: Clipboard?
 
     /// The names of the changes that Undo and Redo would act on next.
     @Published private(set) var undoName: String?
@@ -335,7 +354,7 @@ final class RecorderModel: ObservableObject {
 
     /// Every finished clip with the volume it should play at right now.
     func mix() -> [MixTrack] {
-        tracks.filter { !$0.isRecording }.map {
+        tracks.filter { !$0.isRecording && !$0.isPlaceholder }.map {
             MixTrack(id: $0.id, url: $0.url, offset: $0.offset, start: $0.sourceStart,
                      length: $0.duration, volume: volume(of: $0))
         }
@@ -465,7 +484,16 @@ final class RecorderModel: ObservableObject {
             return
         }
 
-        let track = Track(url: url, name: "Track \(lanes.count + 1)", offset: position)
+        // The recording goes onto the row that was last clicked if that row
+        // is empty, and otherwise onto a new row.
+        let track: Track
+        if let empty = tracks.first(where: { $0.lane == activeLane && $0.isPlaceholder }),
+           !tracks.contains(where: { $0.lane == empty.lane && !$0.isPlaceholder }) {
+            track = Track(lane: empty.lane, url: url, name: empty.name, offset: position, gain: empty.gain,
+                          muted: empty.muted, soloed: empty.soloed, color: empty.color)
+        } else {
+            track = Track(url: url, name: "Track \(lanes.count + 1)", offset: position)
+        }
         track.isRecording = true
         track.onChange = { [weak self] in self?.trackChanged() }
         tracks.append(track)
@@ -606,28 +634,61 @@ final class RecorderModel: ObservableObject {
     func deleteLane(_ id: UUID) {
         guard readyToEdit() else { return }
         checkpoint("Delete Track")
-        discard(tracks.filter { $0.lane == id })
+        discard(tracks.filter { $0.lane == id }, removingRows: true)
+    }
+
+    /// Adds an empty track at the bottom.
+    func newTrack() {
+        guard readyToEdit() else { return }
+        checkpoint("New Track")
+        let row = placeholder(lane: UUID(), name: "Track \(lanes.count + 1)")
+        tracks.append(row)
+        activeLane = row.lane
+        activeTrackID = nil
+        selection = nil
+        notice = nil
+        refreshTimeline()
+        save()
+    }
+
+    /// The stand-in that keeps an empty row's name and settings.
+    private func placeholder(id: UUID = UUID(), lane: UUID, name: String, gain: Float = 1, muted: Bool = false,
+                             soloed: Bool = false, color: Int? = nil) -> Track {
+        // The file is never read; the name is one nothing else in the folder uses.
+        let row = Track(id: id, lane: lane, url: folder.appendingPathComponent(".empty-track"), name: name,
+                        offset: 0, gain: gain, muted: muted, soloed: soloed, color: color, placeholder: true)
+        row.onChange = { [weak self] in self?.trackChanged() }
+        return row
     }
 
     /// Takes clips out of the session. An audio file goes to the Trash once
     /// no clip, nothing that was copied, and nothing Undo could bring back
     /// still uses it.
-    private func discard(_ doomed: [Track]) {
+    private func discard(_ doomed: [Track], removingRows: Bool = false) {
         let ids = Set(doomed.map(\.id))
+        if !removingRows {
+            // A row that loses its last clip stays, empty, with its name and settings.
+            for lane in Set(doomed.map(\.lane)) where !tracks.contains(where: { $0.lane == lane && !ids.contains($0.id) }) {
+                guard let last = doomed.first(where: { $0.lane == lane }),
+                      let index = tracks.firstIndex(where: { $0.lane == lane }) else { continue }
+                tracks.insert(placeholder(lane: lane, name: last.name, gain: last.gain, muted: last.muted,
+                                          soloed: last.soloed, color: last.color), at: index)
+            }
+        }
         tracks.removeAll { ids.contains($0.id) }
         for track in doomed {
             rollRanges[track.id] = nil
             if laneFocus[track.lane] == track.id { laneFocus[track.lane] = nil }
         }
         if let id = activeTrackID, ids.contains(id) { activeTrackID = nil }
-        if let selection, ids.contains(selection.trackID) { self.selection = nil }
         if let note = selectedNotes, ids.contains(note.trackID) { selectedNotes = nil }
         let lanesLeft = Set(tracks.map(\.lane))
         notesShown.formIntersection(lanesLeft)
         if let lane = activeLane, !lanesLeft.contains(lane) { activeLane = nil }
 
         var stuck: [String] = []
-        for url in Set(doomed.map(\.url)) where !isInUse(url) && FileManager.default.fileExists(atPath: url.path) {
+        for url in Set(doomed.filter { !$0.isPlaceholder }.map(\.url))
+        where !isInUse(url) && FileManager.default.fileExists(atPath: url.path) {
             do {
                 try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             } catch {
@@ -644,18 +705,20 @@ final class RecorderModel: ObservableObject {
     /// Whether any clip, what was last copied, or a step that Undo or Redo
     /// could return to, still plays from this file.
     private func isInUse(_ url: URL) -> Bool {
-        tracks.contains { $0.url.path == url.path } || clipboard?.url.path == url.path
-            || undoStack.contains { $0.clips.contains { $0.url.path == url.path } }
-            || redoStack.contains { $0.clips.contains { $0.url.path == url.path } }
+        tracks.contains { !$0.isPlaceholder && $0.url.path == url.path }
+            || (clipboard?.items.contains { $0.content.url.path == url.path } ?? false)
+            || undoStack.contains { $0.clips.contains { !$0.isPlaceholder && $0.url.path == url.path } }
+            || redoStack.contains { $0.clips.contains { !$0.isPlaceholder && $0.url.path == url.path } }
     }
 
     /// Replaces what is held for pasting. A cut clip's audio file is kept
     /// only for as long as it can still be pasted.
-    private func setClipboard(_ content: ClipContent?) {
+    private func setClipboard(_ content: Clipboard?) {
         let old = clipboard
         clipboard = content
-        if let old, !isInUse(old.url) {
-            try? FileManager.default.trashItem(at: old.url, resultingItemURL: nil)
+        for url in Set((old?.items ?? []).map(\.content.url))
+        where !isInUse(url) && FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
     }
 
@@ -875,9 +938,9 @@ final class RecorderModel: ObservableObject {
 
     /// The clip whose notes a row's piano roll shows: the one last clicked,
     /// or until then the first that has notes.
-    func rollTrack(in lane: Lane) -> Track {
+    func rollTrack(in lane: Lane) -> Track? {
         if let id = laneFocus[lane.id], let track = lane.tracks.first(where: { $0.id == id }) { return track }
-        return lane.tracks.first { !$0.notes.isEmpty } ?? lane.tracks[0]
+        return lane.tracks.first { !$0.notes.isEmpty } ?? lane.tracks.first
     }
 
     func toggleNotes(_ lane: Lane) {
@@ -887,7 +950,7 @@ final class RecorderModel: ObservableObject {
                 selectedNotes = nil
             }
         } else {
-            let track = rollTrack(in: lane)
+            guard let track = rollTrack(in: lane) else { return }  // an empty row has no notes to show
             rollRanges[track.id] = Self.keyRange(for: track.notes)
             notesShown.insert(lane.id)
         }
@@ -1003,7 +1066,10 @@ final class RecorderModel: ObservableObject {
             if members[track.lane] == nil { order.append(track.lane) }
             members[track.lane, default: []].append(track)
         }
-        return order.map { Lane(id: $0, tracks: members[$0] ?? []) }
+        return order.map { id in
+            let all = members[id] ?? []
+            return Lane(id: id, tracks: all.filter { !$0.isPlaceholder }, all: all)
+        }
     }
 
     private func track(_ id: UUID?) -> Track? {
@@ -1019,32 +1085,51 @@ final class RecorderModel: ObservableObject {
         return phase == .idle
     }
 
-    /// What cut and copy act on: the highlighted stretch of a clip, or
-    /// failing that the whole of the clip that was last clicked.
-    private var editTarget: (track: Track, start: TimeInterval, end: TimeInterval)? {
-        if let selection, let track = track(selection.trackID) { return (track, selection.start, selection.end) }
-        if let track = track(activeTrackID), !track.isRecording { return (track, 0, track.duration) }
-        return nil
+    /// The stretches of clips that lie inside the highlight, each given in
+    /// seconds from its own clip's start. Rows from the top down, and
+    /// clips in time order within a row.
+    private var highlighted: [(track: Track, start: TimeInterval, end: TimeInterval)] {
+        guard let selection else { return [] }
+        var found: [(track: Track, start: TimeInterval, end: TimeInterval)] = []
+        for lane in selection.lanes {
+            let clips = tracks.filter { $0.lane == lane && !$0.isPlaceholder && !$0.isRecording }
+            for track in clips.sorted(by: { $0.offset < $1.offset }) {
+                let start = max(0, selection.start - track.offset)
+                let end = min(track.duration, selection.end - track.offset)
+                if end - start >= 0.01 { found.append((track, start, end)) }
+            }
+        }
+        return found
     }
 
-    var canCopy: Bool { canEdit && editTarget != nil }
+    /// What cut and copy act on: the highlighted stretches, or failing that
+    /// the whole of the clip that was last clicked.
+    private var editTargets: [(track: Track, start: TimeInterval, end: TimeInterval)] {
+        if selection != nil { return highlighted }
+        if let track = track(activeTrackID), !track.isRecording, !track.isPlaceholder {
+            return [(track, 0, track.duration)]
+        }
+        return []
+    }
+
+    var canCopy: Bool { canEdit && !editTargets.isEmpty }
     var canPaste: Bool { canEdit && clipboard != nil }
-    var canSplit: Bool { canEdit && tracks.contains { !$0.isRecording } }
+    var canSplit: Bool { canEdit && tracks.contains { !$0.isRecording && !$0.isPlaceholder } }
 
     /// Whether a row has something to split: a highlight, or a clip under the playhead.
     func canSplit(inLane lane: UUID) -> Bool {
         guard canEdit else { return false }
-        if let selection, track(selection.trackID)?.lane == lane { return true }
+        if selection != nil { return highlighted.contains { $0.track.lane == lane } }
         return tracks.contains { $0.lane == lane && crosses($0, live.position) }
     }
 
     /// Whether a point on the timeline is inside a clip, clear of its ends.
     private func crosses(_ track: Track, _ position: TimeInterval) -> Bool {
-        !track.isRecording && position >= track.offset + 0.01 && position <= track.end - 0.01
+        !track.isRecording && !track.isPlaceholder && position >= track.offset + 0.01 && position <= track.end - 0.01
     }
     var canSelectAll: Bool { canEdit && (track(activeTrackID) != nil || selectedNotes != nil) }
     /// Whether the Delete key has something to remove: a note, or a stretch of a clip.
-    var canDelete: Bool { (phase == .idle && selectedNotes != nil) || (canEdit && selection != nil) }
+    var canDelete: Bool { (phase == .idle && selectedNotes != nil) || (canEdit && !highlighted.isEmpty) }
     var canJoin: Bool { canEdit && track(activeTrackID).flatMap(joinable) != nil }
     var canUndo: Bool { canEdit && undoName != nil }
     var canRedo: Bool { canEdit && redoName != nil }
@@ -1091,18 +1176,36 @@ final class RecorderModel: ObservableObject {
         guard canEdit, !track.isRecording else { return }
         let start = max(0, min(one, other))
         let end = min(track.duration, max(one, other))
-        if activeLane != track.lane { activeLane = track.lane }
-        if activeTrackID != track.id { activeTrackID = track.id }
-        focus(track)
+        highlight(lanes: [track.lane], from: track.offset + start, to: track.offset + end, anchor: track)
+    }
+
+    /// Highlights a box: a stretch of the timeline, across every row from
+    /// `first` to `last`. `anchor` is the clip the drag began on, if any.
+    func selectBox(from first: UUID, to last: UUID, start one: TimeInterval, end other: TimeInterval,
+                   anchor: Track?) {
+        guard canEdit else { return }
+        let order = lanes.map(\.id)
+        guard let a = order.firstIndex(of: first), let b = order.firstIndex(of: last) else { return }
+        highlight(lanes: Array(order[min(a, b)...max(a, b)]), from: min(one, other), to: max(one, other),
+                  anchor: anchor)
+    }
+
+    private func highlight(lanes: [UUID], from start: TimeInterval, to end: TimeInterval, anchor: Track?) {
+        let start = max(0, start)
+        if let top = lanes.first, activeLane != top { activeLane = top }
+        // A box on one row keeps the clip it began on picked, so the piano roll follows it.
+        let picked = lanes.count == 1 ? anchor : nil
+        if activeTrackID != picked?.id { activeTrackID = picked?.id }
+        if let picked { focus(picked) }
         if selectedNotes != nil { selectedNotes = nil }
-        let range = end - start >= 0.01 ? RangeSelection(trackID: track.id, start: start, end: end) : nil
+        let range = end - start >= 0.01 ? RangeSelection(lanes: lanes, start: start, end: end) : nil
         if range != selection { selection = range }
     }
 
     /// Call when a highlighting drag ends: the playhead goes to where the highlight starts.
     func finishSelecting() {
-        guard phase == .idle, let selection, let track = track(selection.trackID) else { return }
-        live.position = track.offset + selection.start
+        guard phase == .idle, let selection else { return }
+        live.position = selection.start
     }
 
     /// Selects every note of the clip whose notes are being worked on, or
@@ -1120,12 +1223,12 @@ final class RecorderModel: ObservableObject {
         guard canEdit, !track.isRecording else { return }
         pick(lane: track.lane, track: track)
         if selectedNotes != nil { selectedNotes = nil }
-        selection = RangeSelection(trackID: track.id, start: 0, end: track.duration)
+        selection = RangeSelection(lanes: [track.lane], start: track.offset, end: track.end)
     }
 
     /// How far a clip can be dragged before it runs into its neighbours on the same row.
     func moveLimits(for track: Track) -> ClosedRange<TimeInterval> {
-        let others = tracks.filter { $0.lane == track.lane && $0 !== track }
+        let others = tracks.filter { $0.lane == track.lane && $0 !== track && !$0.isPlaceholder }
         let lower = others.filter { $0.end <= track.offset + 0.001 }.map(\.end).max() ?? 0
         let upper = others.filter { $0.offset >= track.end - 0.001 }.map { $0.offset - track.duration }.min()
         return lower...max(lower, upper ?? .greatestFiniteMagnitude)
@@ -1199,18 +1302,26 @@ final class RecorderModel: ObservableObject {
         return later
     }
 
-    /// Splits a clip in two at the playhead, or at both ends of the
-    /// highlighted stretch. Given a row, only that row's clips are split.
+    /// Splits a clip in two at the playhead, or every highlighted clip at
+    /// both ends of the highlight. Given a row, only that row's clips are split.
     func split(inLane lane: UUID? = nil) {
         guard readyToEdit() else { return }
         checkpoint("Split")
-        if let selection, let track = track(selection.trackID), lane == nil || track.lane == lane {
-            let tail = divide(track, at: selection.end)
-            let middle = divide(track, at: selection.start)
-            guard tail != nil || middle != nil else { return }  // the whole clip was highlighted
-            let piece = middle ?? track
-            activate(piece)
-            self.selection = RangeSelection(trackID: piece.id, start: 0, end: piece.duration)
+        if let selection {
+            var changed = false
+            var first: Track?
+            for target in highlighted where lane == nil || target.track.lane == lane {
+                let tail = divide(target.track, at: target.end)
+                let middle = divide(target.track, at: target.start)
+                if tail != nil || middle != nil { changed = true }
+                if first == nil { first = middle ?? target.track }
+            }
+            guard changed else { return }  // nothing but whole clips was highlighted
+            // The highlight stays where it is, now over whole pieces.
+            if selection.lanes.count == 1, let first {
+                activeTrackID = first.id
+                focus(first)
+            }
         } else {
             let position = live.position
             let crossed = tracks.filter { (lane == nil || $0.lane == lane) && crosses($0, position) }
@@ -1229,16 +1340,33 @@ final class RecorderModel: ObservableObject {
         save()
     }
 
+    /// What would be copied now: the highlighted stretches, with where each
+    /// sits relative to the first of them.
+    private func clipping() -> Clipboard? {
+        let targets = editTargets
+        guard let origin = targets.map({ $0.track.offset + $0.start }).min() else { return nil }
+        // Rows are counted from the first one that has anything in it.
+        let rows = selection?.lanes ?? [targets[0].track.lane]
+        let top = targets.compactMap { rows.firstIndex(of: $0.track.lane) }.min() ?? 0
+        return Clipboard(items: targets.map {
+            Clipboard.Item(content: content(of: $0.track, from: $0.start, to: $0.end),
+                           delay: $0.track.offset + $0.start - origin,
+                           row: (rows.firstIndex(of: $0.track.lane) ?? top) - top)
+        })
+    }
+
     func copy() {
-        guard canEdit, let target = editTarget else { return }
-        setClipboard(content(of: target.track, from: target.start, to: target.end))
+        guard canEdit, let copied = clipping() else { return }
+        setClipboard(copied)
     }
 
     func cut() {
-        guard readyToEdit(), let target = editTarget else { return }
+        let targets = editTargets
+        guard readyToEdit(), let copied = clipping() else { return }
         checkpoint("Cut")
-        setClipboard(content(of: target.track, from: target.start, to: target.end))
-        remove(target.track, from: target.start, to: target.end)
+        setClipboard(copied)
+        selection = nil
+        for target in targets { remove(target.track, from: target.start, to: target.end) }
     }
 
     /// The Delete key: removes the selected note, or else the highlighted stretch of a clip.
@@ -1250,66 +1378,99 @@ final class RecorderModel: ObservableObject {
         deleteHighlight()
     }
 
-    /// Removes the highlighted stretch of a clip, leaving a gap.
+    /// Removes whatever the highlight covers, leaving a gap.
     func deleteHighlight() {
-        guard readyToEdit(), let selection, let track = track(selection.trackID) else { return }
+        let targets = highlighted
+        guard readyToEdit(), !targets.isEmpty else { return }
         checkpoint("Delete")
-        remove(track, from: selection.start, to: selection.end)
+        selection = nil
+        for target in targets { remove(target.track, from: target.start, to: target.end) }
     }
 
     /// Takes a stretch out of a clip, leaving a gap. What was before and
     /// after it stay where they are, as separate clips.
     private func remove(_ track: Track, from start: TimeInterval, to end: TimeInterval) {
-        selection = nil
         divide(track, at: end)
         let doomed = divide(track, at: start) ?? track
         discard([doomed])
     }
 
-    /// Copies the highlighted stretch of a clip onto a new row, at the same
-    /// place in time. The clip it came from is left as it is.
+    /// Copies whatever the highlight covers onto new rows, one for each row
+    /// it came from, at the same place in time. The originals are left as they are.
     func newTrackFromHighlight() {
-        guard readyToEdit(), let selection, let track = track(selection.trackID) else { return }
+        let targets = highlighted
+        guard readyToEdit(), !targets.isEmpty else { return }
         checkpoint("New Track")
-        let clip = makeClip(content(of: track, from: selection.start, to: selection.end),
-                            offset: track.offset + selection.start, beside: nil, name: "\(track.name) copy")
-        tracks.append(clip)
-        loadWaveform(clip)
-        self.selection = nil
-        activate(clip)
+        var rows: [UUID: Track] = [:]   // the row a stretch came from, and the first clip of its new row
+        var made: [Track] = []
+        for target in targets {
+            let clip = makeClip(content(of: target.track, from: target.start, to: target.end),
+                                offset: target.track.offset + target.start, beside: rows[target.track.lane],
+                                name: "\(target.track.name) copy")
+            if rows[target.track.lane] == nil { rows[target.track.lane] = clip }
+            tracks.append(clip)
+            loadWaveform(clip)
+            made.append(clip)
+        }
+        selection = nil
+        activate(made[0])
         notice = nil
         refreshTimeline()
         save()
     }
 
-    /// Puts what was copied at the playhead: on the row last clicked if
-    /// there is room for it there, and otherwise on a new row.
+    /// Puts what was copied at the playhead. The copied rows go onto the row
+    /// that was last clicked and the rows below it; a row with no room there
+    /// goes onto a new row at the bottom.
     func paste() {
-        guard readyToEdit(), let content = clipboard else { return }
-        guard FileManager.default.fileExists(atPath: content.url.path) else {
+        guard readyToEdit(), let clipboard else { return }
+        guard clipboard.items.allSatisfy({ FileManager.default.fileExists(atPath: $0.content.url.path) }) else {
             notice = .warning("The audio that was copied is no longer in the session folder, so it can't be pasted.")
-            clipboard = nil
+            self.clipboard = nil
             return
         }
         notice = nil
         checkpoint("Paste")
         let position = live.position
-        let end = position + content.duration
-        var neighbour: Track?
-        if let lane = activeLane {
-            let members = tracks.filter { $0.lane == lane }
-            if members.allSatisfy({ $0.end <= position + 0.001 || $0.offset >= end - 0.001 }) {
-                neighbour = members.first
-            } else {
-                notice = .info("That track already has audio at the playhead, so the copy went on a new track.")
+        let order = lanes.map(\.id)
+        let anchor = activeLane.flatMap { order.firstIndex(of: $0) }
+
+        var homes: [Int: Track] = [:]   // a copied row, and something on the row it's pasted onto
+        var crowded = false
+        if let anchor {
+            for row in 0..<clipboard.rows where anchor + row < order.count {
+                let items = clipboard.items.filter { $0.row == row }
+                guard !items.isEmpty else { continue }
+                let members = tracks.filter { $0.lane == order[anchor + row] }
+                let free = items.allSatisfy { item in
+                    let start = position + item.delay
+                    let end = start + item.content.duration
+                    return members.allSatisfy {
+                        $0.isPlaceholder || $0.end <= start + 0.001 || $0.offset >= end - 0.001
+                    }
+                }
+                if free { homes[row] = members.first } else { crowded = true }
             }
         }
-        let clip = makeClip(content, offset: position, beside: neighbour, name: "\(content.name) copy")
-        tracks.append(clip)
-        loadWaveform(clip)
-        activate(clip)
+        if crowded {
+            notice = .info(clipboard.rows == 1
+                ? "That track already has audio at the playhead, so the copy went on a new track."
+                : "Some tracks already have audio at the playhead, so those copies went on new tracks.")
+        }
+
+        var pasted: [Track] = []
+        for item in clipboard.items.sorted(by: { ($0.row, $0.delay) < ($1.row, $1.delay) }) {
+            let clip = makeClip(item.content, offset: position + item.delay, beside: homes[item.row],
+                                name: "\(item.content.name) copy")
+            if homes[item.row] == nil { homes[item.row] = clip }
+            tracks.append(clip)
+            loadWaveform(clip)
+            pasted.append(clip)
+        }
+        guard let first = pasted.first else { return }
         selection = nil
-        live.position = clip.end  // pasting again continues from here
+        activate(first)   // pasting again goes onto the same rows
+        live.position = position + clipboard.duration  // and continues from here
         refreshTimeline()
         save()
     }
@@ -1323,6 +1484,7 @@ final class RecorderModel: ObservableObject {
     private func joinable(_ track: Track) -> (first: Track, second: Track)? {
         func follows(_ first: Track, _ second: Track) -> Bool {
             first !== second && !first.isRecording && !second.isRecording && first.lane == second.lane
+                && !first.isPlaceholder && !second.isPlaceholder
                 && first.url.path == second.url.path
                 && abs(second.sourceStart - (first.sourceStart + first.duration)) < 0.002
                 && abs(second.offset - first.end) < 0.002
@@ -1360,7 +1522,7 @@ final class RecorderModel: ObservableObject {
 
     /// Call when a drag on one end of a clip begins.
     func beginTrim(_ track: Track) -> TrimOrigin {
-        let others = tracks.filter { $0.lane == track.lane && $0 !== track }
+        let others = tracks.filter { $0.lane == track.lane && $0 !== track && !$0.isPlaceholder }
         let before = others.filter { $0.end <= track.offset + 0.001 }.map(\.end).max() ?? 0
         let after = others.filter { $0.offset >= track.end - 0.001 }.map(\.offset).min() ?? .greatestFiniteMagnitude
         // The ends can be pulled out as far as the audio file goes.
@@ -1369,7 +1531,7 @@ final class RecorderModel: ObservableObject {
         if let file = try? AVAudioFile(forReading: track.url) {
             fileEnd = fileStart + Double(file.length) / file.processingFormat.sampleRate
         }
-        if selection?.trackID == track.id { selection = nil }
+        if selection != nil { selection = nil }
         return TrimOrigin(offset: track.offset, content: content(of: track, from: 0, to: track.duration),
                           earliest: max(0, fileStart, before), latest: max(track.end, min(fileEnd, after)))
     }
@@ -1454,7 +1616,7 @@ final class RecorderModel: ObservableObject {
         guard to != from else { return }
         checkpoint("Move Track")
         order.insert(order.remove(at: from), at: to)
-        tracks = order.flatMap(\.tracks)
+        tracks = order.flatMap(\.all)
         save()
     }
 
@@ -1469,13 +1631,14 @@ final class RecorderModel: ObservableObject {
     func duplicateLane(_ id: UUID) {
         var order = lanes
         guard readyToEdit(), let index = order.firstIndex(where: { $0.id == id }) else { return }
-        let members = order[index].tracks.filter { !$0.isRecording }
+        let members = order[index].all.filter { !$0.isRecording }
         guard let first = members.first else { return }
         checkpoint("Duplicate Track")
         let lane = UUID()
         let copies: [Track] = members.map { member in
             let copy = Track(lane: lane, url: member.url, name: "\(first.name) copy", offset: member.offset,
-                             gain: member.gain, muted: member.muted, soloed: member.soloed, color: member.color)
+                             gain: member.gain, muted: member.muted, soloed: member.soloed, color: member.color,
+                             placeholder: member.isPlaceholder)
             copy.sourceStart = member.sourceStart
             copy.isPart = member.isPart
             copy.duration = member.duration
@@ -1490,9 +1653,9 @@ final class RecorderModel: ObservableObject {
             copy.onChange = { [weak self] in self?.trackChanged() }
             return copy
         }
-        order.insert(Lane(id: lane, tracks: copies), at: index + 1)
-        tracks = order.flatMap(\.tracks)
-        copies.forEach(loadWaveform)
+        order.insert(Lane(id: lane, tracks: copies.filter { !$0.isPlaceholder }, all: copies), at: index + 1)
+        tracks = order.flatMap(\.all)
+        copies.filter { !$0.isPlaceholder }.forEach(loadWaveform)
         refreshTimeline()
         save()
     }
@@ -1510,7 +1673,8 @@ final class RecorderModel: ObservableObject {
         tracks.filter { !$0.isRecording }.map {
             ClipState(id: $0.id, lane: $0.lane, url: $0.url, sourceStart: $0.sourceStart, isPart: $0.isPart,
                       name: $0.name, offset: $0.offset, gain: $0.gain, color: $0.color, duration: $0.duration,
-                      notes: $0.notes, controls: $0.controls, notesStale: $0.notesStale)
+                      notes: $0.notes, controls: $0.controls, notesStale: $0.notesStale,
+                      isPlaceholder: $0.isPlaceholder)
         }
     }
 
@@ -1574,7 +1738,7 @@ final class RecorderModel: ObservableObject {
 
     /// Moves to the Trash the audio files of forgotten steps that nothing uses any more.
     private func sweep(_ steps: [Step]) {
-        for url in Set(steps.flatMap { $0.clips.map(\.url) })
+        for url in Set(steps.flatMap { $0.clips.filter { !$0.isPlaceholder }.map(\.url) })
         where !isInUse(url) && FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
@@ -1603,7 +1767,8 @@ final class RecorderModel: ObservableObject {
             } else {
                 track = Track(id: state.id, lane: state.lane, url: state.url, name: state.name, offset: state.offset,
                               gain: state.gain, muted: mix[state.lane]?.muted ?? false,
-                              soloed: mix[state.lane]?.soloed ?? false, color: state.color)
+                              soloed: mix[state.lane]?.soloed ?? false, color: state.color,
+                              placeholder: state.isPlaceholder)
                 track.onChange = { [weak self] in self?.trackChanged() }
             }
             track.sourceStart = state.sourceStart
@@ -1612,7 +1777,7 @@ final class RecorderModel: ObservableObject {
             if track.notes != state.notes { track.notes = state.notes }
             track.controls = state.controls
             if track.notesStale != state.notesStale { track.notesStale = state.notesStale }
-            if reshaped {
+            if reshaped, !track.isPlaceholder {
                 track.peaks = []
                 loadWaveform(track)
             }
@@ -1709,7 +1874,7 @@ final class RecorderModel: ObservableObject {
                          status: $0.status, data1: $0.data1, data2: $0.data2)
         }
         render = Render(track: track, url: url, messages: messages, destination: destination)
-        if selection?.trackID == track.id { selection = nil }
+        if selection != nil { selection = nil }
         recording = started
         recordingUID = uid
         phase = .rendering
@@ -1812,6 +1977,12 @@ final class RecorderModel: ObservableObject {
 
         var missing = 0
         for record in session.tracks {
+            if record.empty == true {
+                tracks.append(placeholder(id: record.id, lane: record.lane ?? record.id, name: record.name,
+                                          gain: record.gain, muted: record.muted, soloed: record.soloed,
+                                          color: record.color))
+                continue
+            }
             let url = folder.appendingPathComponent(record.file)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 missing += 1
@@ -1854,7 +2025,7 @@ final class RecorderModel: ObservableObject {
         guard !finished.isEmpty || FileManager.default.fileExists(atPath: sessionFile.path) else { return }
 
         var session = SessionFile(tracks: finished.map {
-            TrackRecord(id: $0.id, name: $0.name, file: $0.url.lastPathComponent, offset: $0.offset,
+            TrackRecord(id: $0.id, name: $0.name, file: $0.isPlaceholder ? "" : $0.url.lastPathComponent, offset: $0.offset,
                         gain: $0.gain, muted: $0.muted, soloed: $0.soloed,
                         notes: $0.notes.isEmpty ? nil : $0.notes,
                         controls: $0.controls.isEmpty ? nil : $0.controls,
@@ -1862,7 +2033,8 @@ final class RecorderModel: ObservableObject {
                         lane: $0.lane == $0.id ? nil : $0.lane,
                         sourceStart: $0.isPart ? $0.sourceStart : nil,
                         length: $0.isPart ? $0.duration : nil,
-                        color: $0.color)
+                        color: $0.color,
+                        empty: $0.isPlaceholder ? true : nil)
         })
         session.tempo = tempo
         session.grid = grid
