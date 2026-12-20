@@ -66,6 +66,14 @@ final class Track: ObservableObject, Identifiable {
     @Published var soloed: Bool { didSet { if soloed != oldValue { onChange?() } } }
     /// The row's colour, as a place in `TrackColor.palette`. Nil is the standard blue.
     @Published var color: Int? { didSet { if color != oldValue { onChange?() } } }
+    /// Where the row sits between the speakers: -1 is left, 0 the middle, 1 right.
+    @Published var pan: Float = 0 { didSet { if pan != oldValue { onChange?() } } }
+
+    /// This clip's own level, on top of its row's volume. 1 is unchanged.
+    @Published var clipGain: Float = 1 { didSet { if clipGain != oldValue { onChange?() } } }
+    /// How long the clip takes to fade in at its start and out at its end, in seconds.
+    @Published var fadeIn: TimeInterval = 0 { didSet { if fadeIn != oldValue { onChange?() } } }
+    @Published var fadeOut: TimeInterval = 0 { didSet { if fadeOut != oldValue { onChange?() } } }
 
     /// Waveform overview: the loudest sample in each 1/100 s. Grows while recording.
     @Published var peaks: [Float] = []
@@ -121,6 +129,10 @@ struct TrackRecord: Codable {
     var color: Int?
     /// True for an empty row, which has no audio file.
     var empty: Bool?
+    var pan: Float?
+    var clipGain: Float?
+    var fadeIn: Double?
+    var fadeOut: Double?
 }
 
 /// The colours a track can be given.
@@ -155,6 +167,8 @@ struct SessionFile: Codable {
     // The stretch that loop playback repeats, if one has been set.
     var loopStart: Double?
     var loopEnd: Double?
+    /// The master volume. 1 is unchanged.
+    var master: Float?
 }
 
 /// The spacing of the grid that notes snap to, as a fraction of a 4/4 bar.

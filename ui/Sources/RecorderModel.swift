@@ -26,6 +26,18 @@ final class LiveStatus: ObservableObject {
     @Published var midiActive = false
 }
 
+/// How loud the mix and each track are playing. Kept apart from the rest
+/// because it changes many times a second, so only the meters redraw.
+@MainActor
+final class MeterLevels: ObservableObject {
+    @Published var left: Float = 0
+    @Published var right: Float = 0
+    /// True once the mix has gone over full level, until playback next starts.
+    @Published var clipped = false
+    /// By row.
+    @Published var lanes: [UUID: Float] = [:]
+}
+
 /// The notes selected in a piano roll. They are always notes of one clip.
 struct NoteSelection: Equatable {
     let trackID: UUID
@@ -69,6 +81,9 @@ struct ClipContent {
     let controls: [ControlEvent]
     let notesStale: Bool
     let peaks: [Float]
+    var clipGain: Float = 1
+    var fadeIn: TimeInterval = 0
+    var fadeOut: TimeInterval = 0
 }
 
 /// Everything about a clip that undo puts back. Mute and solo are left out:
@@ -88,6 +103,10 @@ struct ClipState: Equatable {
     let controls: [ControlEvent]
     let notesStale: Bool
     let isPlaceholder: Bool
+    let pan: Float
+    let clipGain: Float
+    let fadeIn: TimeInterval
+    let fadeOut: TimeInterval
 }
 
 /// A clip as it was when a drag on one of its ends began, and how far each end can go.
@@ -225,6 +244,15 @@ final class RecorderModel: ObservableObject {
     @Published var isEditingText = false
 
     let live = LiveStatus()
+    let meters = MeterLevels()
+
+    /// The level of everything together. 1 is unchanged.
+    @Published var masterGain: Float = 1 {
+        didSet {
+            playback.masterVolume = masterGain
+            if masterGain != oldValue { scheduleSave() }
+        }
+    }
 
     private let defaults = UserDefaults.standard
     private let playback = Playback()
@@ -421,6 +449,7 @@ final class RecorderModel: ObservableObject {
         transportHost = host
         transportOrigin = live.position
         transportLoop = loop
+        meters.clipped = false
         openEnded = metronome && endOfAudio <= 0
         phase = .playing
         startTimer()
@@ -495,21 +524,42 @@ final class RecorderModel: ObservableObject {
         guard phase == .playing else { return }
         stopTimer()
         playback.stop()
+        clearMeters()
         phase = .idle
     }
 
     /// Every finished clip with the volume it should play at right now.
     func mix() -> [MixTrack] {
-        tracks.filter { !$0.isRecording && !$0.isPlaceholder }.map {
-            MixTrack(id: $0.id, url: $0.url, offset: $0.offset, start: $0.sourceStart,
-                     length: $0.duration, volume: volume(of: $0))
+        tracks.filter { !$0.isRecording && !$0.isPlaceholder }.map { track in
+            // Every cut gets a fade too short to hear, so it can't click.
+            // Except where two clips are one continuous stretch of a
+            // recording: there a fade would only put a dip in it.
+            let seamBefore = tracks.contains { follows($0, track) }
+            let seamAfter = tracks.contains { follows(track, $0) }
+            return MixTrack(id: track.id, url: track.url, offset: track.offset, start: track.sourceStart,
+                            length: track.duration, volume: volume(of: track), pan: track.pan,
+                            fadeIn: track.fadeIn > 0 ? track.fadeIn : seamBefore ? 0 : Self.declick,
+                            fadeOut: track.fadeOut > 0 ? track.fadeOut : seamAfter ? 0 : Self.declick)
         }
+    }
+
+    /// The length of the fade put on a cut to stop it clicking: 3 thousandths of a second.
+    static let declick = 0.003
+
+    /// Whether `second` carries straight on from `first`: the same row, the
+    /// same recording, and no break in either the audio or the timeline.
+    private func follows(_ first: Track, _ second: Track) -> Bool {
+        first !== second && !first.isRecording && !second.isRecording && first.lane == second.lane
+            && !first.isPlaceholder && !second.isPlaceholder
+            && first.url.path == second.url.path
+            && abs(second.sourceStart - (first.sourceStart + first.duration)) < 0.002
+            && abs(second.offset - first.end) < 0.002
     }
 
     private func volume(of track: Track) -> Float {
         let anySolo = tracks.contains { $0.soloed }
         if track.muted || (anySolo && !track.soloed) { return 0 }
-        return track.gain
+        return track.gain * track.clipGain
     }
 
     private func secondsSince(_ host: UInt64) -> TimeInterval {
@@ -543,9 +593,11 @@ final class RecorderModel: ObservableObject {
                 live.position = endOfAudio
             } else {
                 live.position = position
+                updateMeters()
             }
         case .recording:
             tickRecording()
+            if playback.isRunning { updateMeters() }
         case .rendering:
             tickRender()
         }
@@ -672,10 +724,12 @@ final class RecorderModel: ObservableObject {
         if let punch, let home = tracks.first(where: { $0.lane == punch.lane }) {
             track = Track(lane: home.lane, url: url, name: home.name, offset: position, gain: home.gain,
                           muted: home.muted, soloed: home.soloed, color: home.color)
+            track.pan = home.pan
         } else if let empty = tracks.first(where: { $0.lane == activeLane && $0.isPlaceholder }),
            !tracks.contains(where: { $0.lane == empty.lane && !$0.isPlaceholder }) {
             track = Track(lane: empty.lane, url: url, name: empty.name, offset: position, gain: empty.gain,
                           muted: empty.muted, soloed: empty.soloed, color: empty.color)
+            track.pan = empty.pan
         } else {
             track = Track(url: url, name: "Track \(lanes.count + 1)", offset: position)
         }
@@ -758,6 +812,7 @@ final class RecorderModel: ObservableObject {
         drainPeaks(from: recording, into: &track.peaks)
         let result = fmr_stop(recording)
         playback.stop()
+        clearMeters()
 
         if result.first_host_time != 0 {
             absorbNotes(into: track, firstHost: result.first_host_time)
@@ -808,7 +863,7 @@ final class RecorderModel: ObservableObject {
 
     private func trackChanged() {
         if playback.isRunning {
-            for track in tracks { playback.setVolume(volume(of: track), for: track.id) }
+            for track in tracks { playback.setVolume(volume(of: track), pan: track.pan, for: track.id) }
         }
         refreshTimeline()
         scheduleSave()
@@ -844,10 +899,11 @@ final class RecorderModel: ObservableObject {
 
     /// The stand-in that keeps an empty row's name and settings.
     private func placeholder(id: UUID = UUID(), lane: UUID, name: String, gain: Float = 1, muted: Bool = false,
-                             soloed: Bool = false, color: Int? = nil) -> Track {
+                             soloed: Bool = false, color: Int? = nil, pan: Float = 0) -> Track {
         // The file is never read; the name is one nothing else in the folder uses.
         let row = Track(id: id, lane: lane, url: folder.appendingPathComponent(".empty-track"), name: name,
                         offset: 0, gain: gain, muted: muted, soloed: soloed, color: color, placeholder: true)
+        row.pan = pan
         row.onChange = { [weak self] in self?.trackChanged() }
         return row
     }
@@ -863,7 +919,7 @@ final class RecorderModel: ObservableObject {
                 guard let last = doomed.first(where: { $0.lane == lane }),
                       let index = tracks.firstIndex(where: { $0.lane == lane }) else { continue }
                 tracks.insert(placeholder(lane: lane, name: last.name, gain: last.gain, muted: last.muted,
-                                          soloed: last.soloed, color: last.color), at: index)
+                                          soloed: last.soloed, color: last.color, pan: last.pan), at: index)
             }
         }
         tracks.removeAll { ids.contains($0.id) }
@@ -989,9 +1045,10 @@ final class RecorderModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         isExporting = true
+        let master = masterGain
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try Mixing.export(audible, to: url) }
+                Result { try Mixing.export(audible, to: url, master: master) }
             }.value
             guard let self else { return }
             self.isExporting = false
@@ -1448,7 +1505,10 @@ final class RecorderModel: ObservableObject {
         let lastPeak = min(track.peaks.count, max(firstPeak, Int((end * Waveform.peaksPerSecond).rounded(.up))))
         return ClipContent(url: track.url, sourceStart: track.sourceStart + start, duration: end - start,
                            name: track.name, gain: track.gain, notes: notes, controls: controls,
-                           notesStale: track.notesStale, peaks: Array(track.peaks[firstPeak..<lastPeak]))
+                           notesStale: track.notesStale, peaks: Array(track.peaks[firstPeak..<lastPeak]),
+                           clipGain: track.clipGain,
+                           fadeIn: start <= 0.001 ? min(track.fadeIn, end - start) : 0,
+                           fadeOut: end >= track.duration - 0.001 ? min(track.fadeOut, end - start) : 0)
     }
 
     /// A new clip made from `content`. On an existing row it takes that row's name and mix settings.
@@ -1469,6 +1529,10 @@ final class RecorderModel: ObservableObject {
         }
         clip.controls = content.controls
         clip.notesStale = content.notesStale
+        clip.pan = neighbour?.pan ?? 0
+        clip.clipGain = content.clipGain
+        clip.fadeIn = content.fadeIn
+        clip.fadeOut = content.fadeOut
         clip.onChange = { [weak self] in self?.trackChanged() }
         return clip
     }
@@ -1487,6 +1551,9 @@ final class RecorderModel: ObservableObject {
         track.peaks = kept.peaks
         track.duration = time
         track.isPart = true
+        // The fade-out goes with the later piece, which now has the end.
+        track.fadeOut = 0
+        track.fadeIn = min(track.fadeIn, time)
         tracks.insert(later, at: index + 1)
         loadWaveform(track)
         loadWaveform(later)
@@ -1666,6 +1733,148 @@ final class RecorderModel: ObservableObject {
         save()
     }
 
+    // MARK: Mixing
+
+    /// Reads how loud the mix and each row have just been, for the meters.
+    /// A meter jumps up at once and falls back gradually.
+    private func updateMeters() {
+        let heard = playback.meters.take()
+        func settle(_ old: Float, _ new: Float) -> Float {
+            let level = max(new, old * 0.9)
+            return level < 0.001 ? 0 : level
+        }
+        let left = settle(meters.left, heard.master.left)
+        let right = settle(meters.right, heard.master.right)
+        if left != meters.left { meters.left = left }
+        if right != meters.right { meters.right = right }
+        if heard.master.left > 1 || heard.master.right > 1, !meters.clipped { meters.clipped = true }
+
+        // A row is as loud as its loudest clip, after its volume.
+        var lanes: [UUID: Float] = [:]
+        for track in tracks {
+            guard let peak = heard.clips[track.id] else { continue }
+            lanes[track.lane] = max(lanes[track.lane] ?? 0, peak * volume(of: track))
+        }
+        for (lane, old) in meters.lanes { lanes[lane] = settle(old, lanes[lane] ?? 0) }
+        lanes = lanes.filter { $0.value > 0 }
+        if lanes != meters.lanes { meters.lanes = lanes }
+    }
+
+    private func clearMeters() {
+        _ = playback.meters.take()
+        if meters.left != 0 { meters.left = 0 }
+        if meters.right != 0 { meters.right = 0 }
+        if !meters.lanes.isEmpty { meters.lanes = [:] }
+    }
+
+    /// Sets how long a clip takes to fade in or out, within what the clip has room for.
+    func setFade(_ track: Track, fadeIn: TimeInterval? = nil, fadeOut: TimeInterval? = nil) {
+        if let fadeIn { track.fadeIn = max(0, min(fadeIn, track.duration - track.fadeOut)) }
+        if let fadeOut { track.fadeOut = max(0, min(fadeOut, track.duration - track.fadeIn)) }
+    }
+
+    /// The clips whose own level the gain commands change: every clip the
+    /// highlight touches, or failing that the clip that was last clicked.
+    private var gainTargets: [Track] {
+        if selection != nil {
+            var seen = Set<UUID>()
+            return highlighted.map(\.track).filter { seen.insert($0.id).inserted }
+        }
+        if let track = track(activeTrackID), !track.isRecording, !track.isPlaceholder { return [track] }
+        return []
+    }
+
+    var canChangeClipGain: Bool { canEdit && !gainTargets.isEmpty }
+
+    /// Makes clips louder or quieter by a number of decibels, on top of their row's volume.
+    func changeClipGain(byDecibels change: Float) {
+        let targets = gainTargets
+        guard canEdit, !targets.isEmpty else { return }
+        checkpoint("Change Clip Gain")
+        for track in targets { track.clipGain = min(8, max(0.1, track.clipGain * pow(10, change / 20))) }
+    }
+
+    func resetClipGain() {
+        let targets = gainTargets.filter { $0.clipGain != 1 }
+        guard canEdit, !targets.isEmpty else { return }
+        checkpoint("Reset Clip Gain")
+        for track in targets { track.clipGain = 1 }
+    }
+
+    /// Sets each clip's own level so that its loudest moment sits 1 dB below full.
+    func normalize() {
+        let targets = gainTargets
+        guard canEdit, !targets.isEmpty else { return }
+        let loud = targets.filter { ($0.peaks.max() ?? 0) > 0.0001 }
+        guard !loud.isEmpty else {
+            notice = .info("There is nothing but silence there to normalize.")
+            return
+        }
+        checkpoint("Normalize")
+        let target = Float(pow(10, -1.0 / 20))
+        for track in loud { track.clipGain = min(8, max(0.1, target / (track.peaks.max() ?? 1))) }
+        notice = nil
+    }
+
+    /// The clip that was last clicked and the one that follows it with no gap, if there is one.
+    private var crossfadePair: (first: Track, second: Track)? {
+        guard let first = track(activeTrackID), !first.isRecording, !first.isPlaceholder else { return nil }
+        let second = tracks.first {
+            $0.lane == first.lane && $0 !== first && !$0.isPlaceholder && !$0.isRecording
+                && abs($0.offset - first.end) < 0.01
+        }
+        return second.map { (first, $0) }
+    }
+
+    var canCrossfade: Bool { canEdit && crossfadePair != nil }
+
+    /// Crossfades the clip that was last clicked into the one after it. Each
+    /// is extended a little way over the other, where its recording has the
+    /// audio to spare, and they fade across the overlap.
+    func crossfade() {
+        guard readyToEdit(), let (first, second) = crossfadePair else { return }
+        guard !follows(first, second) else {
+            notice = .info("Those two clips are one unbroken stretch of the same recording, so there is nothing to crossfade.")
+            return
+        }
+        var spareAfter = 0.0
+        if let file = try? AVAudioFile(forReading: first.url) {
+            spareAfter = Double(file.length) / file.processingFormat.sampleRate - (first.sourceStart + first.duration)
+        }
+        let later = min(0.05, max(0, spareAfter))
+        let earlier = min(0.05, max(0, second.sourceStart))
+        let overlap = later + earlier
+        guard overlap >= 0.005 else {
+            notice = .info("Neither clip has any audio beyond the cut to fade across. Fade each end instead, by dragging the dot at a clip's top corner.")
+            return
+        }
+        checkpoint("Crossfade")
+        first.duration += later
+        first.isPart = true
+        // Pulling the second clip's start back means its notes begin that much later within it.
+        second.notes = second.notes.map { note in
+            var moved = note
+            moved.start += earlier
+            return moved
+        }
+        second.controls = second.controls.map { control in
+            var moved = control
+            moved.time += earlier
+            return moved
+        }
+        second.sourceStart -= earlier
+        second.isPart = true
+        second.duration += earlier
+        second.offset -= earlier
+        first.fadeOut = min(overlap, first.duration - first.fadeIn)
+        second.fadeIn = min(overlap, second.duration - second.fadeOut)
+        loadWaveform(first)
+        loadWaveform(second)
+        notice = nil
+        refreshTimeline()
+        save()
+    }
+
     // MARK: Joining and trimming clips
 
     /// The pair a clip can be joined into: with the clip after it on its
@@ -1673,13 +1882,6 @@ final class RecorderModel: ObservableObject {
     /// consecutive stretches of the same recording and sit end to end,
     /// which is how a split leaves them.
     private func joinable(_ track: Track) -> (first: Track, second: Track)? {
-        func follows(_ first: Track, _ second: Track) -> Bool {
-            first !== second && !first.isRecording && !second.isRecording && first.lane == second.lane
-                && !first.isPlaceholder && !second.isPlaceholder
-                && first.url.path == second.url.path
-                && abs(second.sourceStart - (first.sourceStart + first.duration)) < 0.002
-                && abs(second.offset - first.end) < 0.002
-        }
         if let next = tracks.first(where: { follows(track, $0) }) { return (track, next) }
         if let previous = tracks.first(where: { follows($0, track) }) { return (previous, track) }
         return nil
@@ -1701,6 +1903,7 @@ final class RecorderModel: ObservableObject {
             return moved
         }
         first.notesStale = first.notesStale || second.notesStale
+        first.fadeOut = second.fadeOut
         first.peaks += second.peaks
         first.duration = second.sourceStart + second.duration - first.sourceStart
         first.isPart = true
@@ -1771,6 +1974,12 @@ final class RecorderModel: ObservableObject {
         track.peaks = peaks
         if track.duration != length { track.duration = length }
         if track.offset != start { track.offset = start }
+        // Fades can't be longer than what is left of the clip.
+        if track.fadeIn + track.fadeOut > length {
+            let scale = length / (track.fadeIn + track.fadeOut)
+            track.fadeIn *= scale
+            track.fadeOut *= scale
+        }
     }
 
     /// Call when a drag on one end of a clip ends.
@@ -1841,6 +2050,10 @@ final class RecorderModel: ObservableObject {
             }
             copy.controls = member.controls
             copy.notesStale = member.notesStale
+            copy.pan = member.pan
+            copy.clipGain = member.clipGain
+            copy.fadeIn = member.fadeIn
+            copy.fadeOut = member.fadeOut
             copy.onChange = { [weak self] in self?.trackChanged() }
             return copy
         }
@@ -1865,7 +2078,8 @@ final class RecorderModel: ObservableObject {
             ClipState(id: $0.id, lane: $0.lane, url: $0.url, sourceStart: $0.sourceStart, isPart: $0.isPart,
                       name: $0.name, offset: $0.offset, gain: $0.gain, color: $0.color, duration: $0.duration,
                       notes: $0.notes, controls: $0.controls, notesStale: $0.notesStale,
-                      isPlaceholder: $0.isPlaceholder)
+                      isPlaceholder: $0.isPlaceholder, pan: $0.pan, clipGain: $0.clipGain,
+                      fadeIn: $0.fadeIn, fadeOut: $0.fadeOut)
         }
     }
 
@@ -1968,6 +2182,10 @@ final class RecorderModel: ObservableObject {
             if track.notes != state.notes { track.notes = state.notes }
             track.controls = state.controls
             if track.notesStale != state.notesStale { track.notesStale = state.notesStale }
+            if track.pan != state.pan { track.pan = state.pan }
+            if track.clipGain != state.clipGain { track.clipGain = state.clipGain }
+            if track.fadeIn != state.fadeIn { track.fadeIn = state.fadeIn }
+            if track.fadeOut != state.fadeOut { track.fadeOut = state.fadeOut }
             if reshaped, !track.isPlaceholder {
                 track.peaks = []
                 loadWaveform(track)
@@ -2159,6 +2377,7 @@ final class RecorderModel: ObservableObject {
         grid = .sixteenth
         loopRange = nil
         looping = false
+        masterGain = 1
         defer { refreshTimeline() }
         guard let data = try? Data(contentsOf: sessionFile) else { return }
         guard let session = try? JSONDecoder().decode(SessionFile.self, from: data) else {
@@ -2168,13 +2387,14 @@ final class RecorderModel: ObservableObject {
         tempo = session.tempo ?? 120
         grid = session.grid ?? .sixteenth
         if let start = session.loopStart, let end = session.loopEnd, end > start { loopRange = start...end }
+        masterGain = session.master ?? 1
 
         var missing = 0
         for record in session.tracks {
             if record.empty == true {
                 tracks.append(placeholder(id: record.id, lane: record.lane ?? record.id, name: record.name,
                                           gain: record.gain, muted: record.muted, soloed: record.soloed,
-                                          color: record.color))
+                                          color: record.color, pan: record.pan ?? 0))
                 continue
             }
             let url = folder.appendingPathComponent(record.file)
@@ -2192,6 +2412,10 @@ final class RecorderModel: ObservableObject {
             track.notes = record.notes ?? []
             track.controls = record.controls ?? []
             track.notesStale = record.notesStale ?? false
+            track.pan = record.pan ?? 0
+            track.clipGain = record.clipGain ?? 1
+            track.fadeIn = record.fadeIn ?? 0
+            track.fadeOut = record.fadeOut ?? 0
             adopt(track)
         }
         if missing > 0 {
@@ -2228,12 +2452,17 @@ final class RecorderModel: ObservableObject {
                         sourceStart: $0.isPart ? $0.sourceStart : nil,
                         length: $0.isPart ? $0.duration : nil,
                         color: $0.color,
-                        empty: $0.isPlaceholder ? true : nil)
+                        empty: $0.isPlaceholder ? true : nil,
+                        pan: $0.pan == 0 ? nil : $0.pan,
+                        clipGain: $0.clipGain == 1 ? nil : $0.clipGain,
+                        fadeIn: $0.fadeIn == 0 ? nil : $0.fadeIn,
+                        fadeOut: $0.fadeOut == 0 ? nil : $0.fadeOut)
         })
         session.tempo = tempo
         session.grid = grid
         session.loopStart = loopRange?.lowerBound
         session.loopEnd = loopRange?.upperBound
+        session.master = masterGain == 1 ? nil : masterGain
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
