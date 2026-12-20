@@ -317,16 +317,24 @@ private struct OptionsBar: View {
 // MARK: - Empty state and notices
 
 private struct EmptyTimeline: View {
+    @EnvironmentObject private var model: RecorderModel
+
     var body: some View {
         VStack(spacing: 8) {
             Text("No tracks yet").font(.title2)
             Text("Press the record button or R to record your first track.\nEach new recording becomes its own track, and the others play along while you record.")
                 .font(.callout)
                 .multilineTextAlignment(.center)
+            Button("New Track") { model.newTrack() }
+                .padding(.top, 6)
         }
         .foregroundStyle(.secondary)
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("New Track") { model.newTrack() }
+        }
     }
 }
 
