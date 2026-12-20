@@ -14,6 +14,8 @@ struct ContentView: View {
             } else {
                 TimelineView()
             }
+            Divider()
+            MasterBar(meters: model.meters)
             if let notice = model.notice {
                 Divider()
                 NoticeBar(notice: notice)
@@ -334,6 +336,66 @@ private struct OptionsBar: View {
         .disabled(model.phase == .recording || model.phase == .rendering)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+
+// MARK: - Master
+
+/// The bottom of the window: the volume of everything together, and how loud it is playing.
+private struct MasterBar: View {
+    @EnvironmentObject private var model: RecorderModel
+    @ObservedObject var meters: MeterLevels
+
+    private var reading: String {
+        if meters.clipped { return "CLIP" }
+        let level = max(meters.left, meters.right)
+        return level > 0.001 ? String(format: "%.1f dB", MeterScale.decibels(level)) : ""
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Master")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Slider(value: Binding(
+                get: { model.masterGain },
+                // Close to the middle counts as the middle.
+                set: { model.masterGain = abs($0 - 1) < 0.05 ? 1 : $0 }), in: 0...2)
+                .controlSize(.small)
+                .frame(width: 150)
+                .help("Master volume. The middle leaves the mix as it is.")
+                .accessibilityLabel("Master volume")
+            VStack(spacing: 2) {
+                bar(meters.left)
+                bar(meters.right)
+            }
+            .frame(width: 220, height: 10)
+            .accessibilityElement()
+            .accessibilityLabel("Master level")
+            .accessibilityValue(reading.isEmpty ? "silent" : reading)
+            Text(reading)
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(meters.clipped ? Color.red : Color.secondary)
+                .frame(width: 58, alignment: .leading)
+                .help(meters.clipped ? "The mix went over full level. Turn the master or some tracks down." : "")
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
+    }
+
+    private func bar(_ level: Float) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.1))
+                if level > 0.001 {
+                    Capsule()
+                        .fill(MeterScale.color(level))
+                        .frame(width: max(geometry.size.width * MeterScale.fraction(level), geometry.size.height))
+                }
+            }
+        }
     }
 }
 

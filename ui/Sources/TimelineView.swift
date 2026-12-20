@@ -2,12 +2,22 @@ import AppKit
 import SwiftUI
 
 private enum Layout {
-    static let headerWidth: CGFloat = 200
+    static let headerWidth: CGFloat = 232
     static let laneHeight: CGFloat = 84
     static let rulerHeight: CGFloat = 24
     /// A clip is a little shorter than its row, and has a bar along its top to drag it by.
     static let clipInset: CGFloat = 5
     static let handleHeight: CGFloat = 13
+    /// A clip narrower than this has no room for its fade dots. With no
+    /// fade, a dot rests this far in from the clip's end, clear of the grip
+    /// that trims it.
+    static let fadeRoom: CGFloat = 60
+    static let fadeRest: CGFloat = 11
+
+    /// Where a clip's two fade dots sit along the row: at the inner end of each fade.
+    @MainActor static func fadeDots(left: CGFloat, right: CGFloat, track: Track, pps: Double) -> (fadeIn: CGFloat, fadeOut: CGFloat) {
+        (left + max(fadeRest, CGFloat(track.fadeIn * pps)), right - max(fadeRest, CGFloat(track.fadeOut * pps)))
+    }
     /// Waveforms are drawn in tiles this wide, so a long track never needs one enormous canvas.
     static let tileWidth: CGFloat = 512
     /// Height of one key's row in a piano roll, and the width of the keyboard beside it.
@@ -235,10 +245,24 @@ private struct TrackHeader: View {
                     .controlSize(.small)
                     .help("Volume. The middle leaves the track as recorded.")
                     .accessibilityLabel("Volume of \(track.name)")
+                Slider(value: Binding(
+                    get: { track.pan },
+                    // Close to the middle counts as the middle.
+                    set: { value in lane.all.forEach { $0.pan = abs(value) < 0.1 ? 0 : value } }), in: -1...1,
+                       onEditingChanged: { editing in
+                           if editing { model.checkpoint("Change Pan") }
+                       })
+                    .controlSize(.mini)
+                    .frame(width: 42)
+                    .help("Pan: left to right. The middle is straight ahead.")
+                    .accessibilityLabel("Pan of \(track.name)")
             }
             .disabled(track.isRecording)
         }
         .padding(.horizontal, 12)
+        .overlay(alignment: .trailing) {
+            TrackMeter(meters: model.meters, lane: lane.id)
+        }
         .frame(maxHeight: .infinity)
         .background(lift == 0 ? Color.clear : Color(nsColor: .controlBackgroundColor))
         .offset(y: lift)
@@ -333,12 +357,13 @@ private struct LaneRow: View {
         case nothing
         case move(Track, from: TimeInterval, within: ClosedRange<TimeInterval>)
         case trim(Track, from: TrimOrigin, atStart: Bool)
+        case fade(Track, atStart: Bool)
         /// A highlight box, and the clip it began on if it began on one.
         case box(Track?)
     }
 
     /// The parts of a clip that do different things when dragged.
-    private enum Zone { case bar, start, end, waveform }
+    private enum Zone { case bar, start, end, fadeIn, fadeOut, waveform }
     @State private var action: Action?
     @State private var dragged = false
     /// When and where the last click landed, to tell a double-click from two clicks.
@@ -371,7 +396,7 @@ private struct LaneRow: View {
                 NSCursor.arrow.set()
             }
         }
-        .help("Drag to highlight; carry on over other tracks to highlight them too. Double-click a clip to highlight all of it. Drag the bar along a clip's top to move it, or either end to trim it. Right-click for more.")
+        .help("Drag to highlight; carry on over other tracks to highlight them too. Double-click a clip to highlight all of it. Drag the bar along a clip's top to move it, either end to trim it, or a dot on the bar to fade it. Right-click for more.")
     }
 
     /// The menu for a right-click at a point on the row. Like a click, it
@@ -402,6 +427,21 @@ private struct LaneRow: View {
             })
         }
         menu.addItem(ActionItem("Join Clips", enabled: model.canJoin) { model.join() })
+        menu.addItem(ActionItem("Crossfade into Next Clip", enabled: model.canCrossfade) { model.crossfade() })
+        let gain = NSMenuItem(title: "Clip Gain", action: nil, keyEquivalent: "")
+        gain.isEnabled = model.canChangeClipGain
+        let steps = NSMenu()
+        steps.autoenablesItems = false
+        for change in [3, 1, -1, -3] as [Float] {
+            steps.addItem(ActionItem(String(format: "%+.0f dB", change).replacingOccurrences(of: "-", with: "−"), enabled: true) {
+                model.changeClipGain(byDecibels: change)
+            })
+        }
+        steps.addItem(.separator())
+        steps.addItem(ActionItem("Reset", enabled: true) { model.resetClipGain() })
+        gain.submenu = steps
+        menu.addItem(gain)
+        menu.addItem(ActionItem("Normalize", enabled: model.canChangeClipGain) { model.normalize() })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Cut", enabled: model.canCopy) { model.cut() })
         menu.addItem(ActionItem("Copy", enabled: model.canCopy) { model.copy() })
@@ -459,7 +499,14 @@ private struct LaneRow: View {
                     if point.x <= left + 5 { return (track, .start) }
                     if point.x >= right - 5 { return (track, .end) }
                 }
-                return (track, point.y < Layout.clipInset + Layout.handleHeight ? .bar : .waveform)
+                guard point.y < Layout.clipInset + Layout.handleHeight else { return (track, .waveform) }
+                // On the bar, the two dots set how long the clip fades in and out.
+                if right - left >= Layout.fadeRoom {
+                    let dots = Layout.fadeDots(left: left, right: right, track: track, pps: pps)
+                    if abs(point.x - dots.fadeIn) <= 5 { return (track, .fadeIn) }
+                    if abs(point.x - dots.fadeOut) <= 5 { return (track, .fadeOut) }
+                }
+                return (track, .bar)
             }
         }
         return nil
@@ -481,6 +528,8 @@ private struct LaneRow: View {
                         case .start, .end:
                             action = idle ? .trim(found.track, from: model.beginTrim(found.track),
                                                   atStart: found.zone == .start) : .nothing
+                        case .fadeIn, .fadeOut:
+                            action = idle ? .fade(found.track, atStart: found.zone == .fadeIn) : .nothing
                         }
                     } else {
                         action = .box(nil)
@@ -496,6 +545,9 @@ private struct LaneRow: View {
                         model.checkpoint("Move Clip")
                     case .trim:
                         model.checkpoint("Trim Clip")
+                    case .fade(let track, _):
+                        model.pick(lane: track.lane, track: track)
+                        model.checkpoint("Change Fade")
                     default:
                         break
                     }
@@ -512,6 +564,12 @@ private struct LaneRow: View {
                     model.trim(track, from: origin,
                                start: atStart ? model.snapTime(origin.offset + seconds, free: free) : origin.offset,
                                end: atStart ? end : model.snapTime(end + seconds, free: free))
+                case .fade(let track, let atStart):
+                    // The fade runs from the clip's end to the pointer. Close to the end is no fade at all.
+                    let reach = atStart ? drag.location.x - CGFloat(track.offset * pps)
+                                        : CGFloat(track.end * pps) - drag.location.x
+                    let length = reach < Layout.fadeRest ? 0 : Double(reach) / pps
+                    if atStart { model.setFade(track, fadeIn: length) } else { model.setFade(track, fadeOut: length) }
                 case .box(let anchor):
                     model.selectBox(from: lane.id, to: row(atY: drag.location.y),
                                     start: Double(drag.startLocation.x) / pps, end: Double(drag.location.x) / pps,
@@ -647,13 +705,53 @@ private struct ClipView: View {
             LazyHStack(spacing: 0) {
                 ForEach(0..<tiles, id: \.self) { index in
                     let start = CGFloat(index) * Layout.tileWidth
-                    WaveTile(peaks: track.peaks, startX: start, pps: pps, color: tint)
+                    WaveTile(peaks: track.peaks, startX: start, pps: pps, color: tint, gain: track.clipGain)
                         .frame(width: min(Layout.tileWidth, width - start))
                 }
             }
             .frame(width: width, height: height - Layout.handleHeight, alignment: .leading)
         }
         .frame(width: width, height: height, alignment: .leading)
+        // Fades: each darkens the corner it takes away.
+        .overlay(alignment: .topLeading) {
+            if track.fadeIn * pps > 0.5 {
+                FadeCorner(atStart: true)
+                    .fill(Color.black.opacity(0.5))
+                    .frame(width: CGFloat(track.fadeIn * pps), height: height - Layout.handleHeight)
+                    .offset(y: Layout.handleHeight)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if track.fadeOut * pps > 0.5 {
+                FadeCorner(atStart: false)
+                    .fill(Color.black.opacity(0.5))
+                    .frame(width: CGFloat(track.fadeOut * pps), height: height - Layout.handleHeight)
+                    .offset(y: Layout.handleHeight)
+            }
+        }
+        // On the bar: the dots that fades are dragged by, and the clip's own gain if it has been changed.
+        .overlay(alignment: .topLeading) {
+            if width >= Layout.fadeRoom, !track.isRecording {
+                let dots = Layout.fadeDots(left: 0, right: width, track: track, pps: pps)
+                ZStack(alignment: .topLeading) {
+                    ForEach([dots.fadeIn, dots.fadeOut], id: \.self) { x in
+                        Circle()
+                            .fill(Color.white.opacity(0.8))
+                            .frame(width: 6, height: 6)
+                            .offset(x: x - 3, y: Layout.handleHeight / 2 - 3)
+                    }
+                    if track.clipGain != 1 {
+                        Text(ClipView.decibels(track.clipGain))
+                            .font(.system(size: 9, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.9))
+                            .fixedSize()
+                            .offset(x: dots.fadeIn + 8, y: 1)
+                    }
+                }
+                .frame(width: width, height: Layout.handleHeight, alignment: .topLeading)
+            }
+        }
         .background(tint.opacity(0.14))
         .clipShape(shape)
         .overlay(shape.strokeBorder(tint.opacity(active ? 0.95 : 0.45), lineWidth: active ? 1.5 : 1))
@@ -665,6 +763,60 @@ private struct ClipView: View {
         .accessibilityElement()
         .accessibilityLabel("Clip of \(track.name), \(track.duration.formatted(.number.precision(.fractionLength(1)))) seconds long")
     }
+
+    /// "+3.0 dB" for a gain of 1.41, and so on.
+    static func decibels(_ gain: Float) -> String {
+        String(format: "%+.1f dB", 20 * log10(max(gain, 0.0001))).replacingOccurrences(of: "-", with: "−")
+    }
+}
+
+/// The corner of a clip that a fade takes away: above the curve the level follows.
+private struct FadeCorner: Shape {
+    let atStart: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        // The level follows a quarter of a sine wave, rising from nothing at the clip's end.
+        path.move(to: CGPoint(x: atStart ? rect.minX : rect.maxX, y: rect.maxY))
+        for step in 0...16 {
+            let along = Double(step) / 16
+            let x = atStart ? rect.minX + rect.width * along : rect.maxX - rect.width * along
+            path.addLine(to: CGPoint(x: x, y: rect.maxY - rect.height * sin(Double.pi / 2 * along)))
+        }
+        path.addLine(to: CGPoint(x: atStart ? rect.minX : rect.maxX, y: rect.minY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// How a level is shown on a meter: the top 60 dB, green up to 6 dB below full, then orange, and red over it.
+enum MeterScale {
+    static func decibels(_ level: Float) -> Float { level > 0 ? 20 * log10(level) : -.infinity }
+    static func fraction(_ level: Float) -> CGFloat { CGFloat(min(max((decibels(level) + 60) / 60, 0), 1)) }
+    static func color(_ level: Float) -> Color { level > 1 ? .red : decibels(level) > -6 ? .orange : .green }
+}
+
+/// A thin meter at the edge of a track's header, showing how loud the track is playing.
+private struct TrackMeter: View {
+    @ObservedObject var meters: MeterLevels
+    let lane: UUID
+
+    var body: some View {
+        let level = meters.lanes[lane] ?? 0
+        GeometryReader { geometry in
+            Rectangle()
+                .fill(MeterScale.color(level))
+                .frame(height: geometry.size.height * MeterScale.fraction(level))
+                .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+        .frame(width: 3)
+        .background(Color.primary.opacity(0.08))
+        .padding(.vertical, 6)
+        .padding(.trailing, 3)
+        .accessibilityElement()
+        .accessibilityLabel("Level")
+        .accessibilityValue(level > 0 ? String(format: "%.0f dB", MeterScale.decibels(level)) : "silent")
+    }
 }
 
 /// A slice of a waveform, one vertical bar per point of width.
@@ -673,6 +825,8 @@ private struct WaveTile: View {
     let startX: CGFloat
     let pps: Double
     let color: Color
+    /// The clip's own gain, so the waveform shows what will be heard.
+    var gain: Float = 1
 
     var body: some View {
         Canvas { context, size in
@@ -686,7 +840,7 @@ private struct WaveTile: View {
                 let last = min(peaks.count, max(first + 1, Int((position + 1) * peaksPerPoint)))
                 var peak: Float = 0
                 for index in first..<last { peak = max(peak, peaks[index]) }
-                let half = max(0.5, CGFloat(min(peak, 1)) * (middle - 3))
+                let half = max(0.5, CGFloat(min(peak * gain, 1)) * (middle - 3))
                 path.addRect(CGRect(x: CGFloat(x), y: middle - half, width: 1, height: half * 2))
             }
             context.fill(path, with: .color(color))

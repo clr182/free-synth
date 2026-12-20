@@ -90,6 +90,10 @@ struct FMRecorderApp: App {
                 Button("Join Clips") { model.join() }
                     .keyboardShortcut("j")
                     .disabled(model.isEditingText || !model.canJoin)
+                Button("Crossfade into Next Clip") { model.crossfade() }
+                    .disabled(model.isEditingText || !model.canCrossfade)
+                Button("Normalize") { model.normalize() }
+                    .disabled(model.isEditingText || !model.canChangeClipGain)
             }
         }
     }
