@@ -69,9 +69,9 @@ Sessions save automatically to `Music/FM Recorder` in your home folder, as a fol
 
 ### Editing
 
-Drag across a track's waveform to highlight part of it, then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. None of this changes the audio files.
+Drag across a track's waveform to highlight part of it, and keep dragging over the tracks above or below to highlight them too. Then cut, copy and paste with ⌘X, ⌘C and ⌘V. ⌘T splits a track at the playhead. To move a piece, drag the bar along its top; to trim it, drag either end. ⌘J joins split pieces back together. Right-click a track for the same commands, and to copy the highlighted part onto a new track. None of this changes the audio files.
 
-Right-click a track's name to duplicate it, give it a colour or move it up or down. You can also drag the name to move the track.
+Right-click a track's name to duplicate it, give it a colour or move it up or down. You can also drag the name to move the track. The + Track button, or a right-click on the timeline, adds an empty track; a recording goes onto an empty track if you clicked it last.
 
 ### Notes
 
