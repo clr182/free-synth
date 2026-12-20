@@ -99,6 +99,42 @@ struct TrimOrigin {
     let latest: TimeInterval
 }
 
+/// When the parts of a recording happen: the playback it's made against, the
+/// metronome, and the new audio itself.
+struct RecordingPlan: Equatable {
+    /// Where on the timeline playback begins, and where the new audio begins.
+    var playFrom: TimeInterval
+    var recordFrom: TimeInterval
+    /// Seconds from pressing record until playback begins.
+    var lead: TimeInterval
+    /// How long to record for. Zero is until stopped.
+    var length: TimeInterval
+    /// When the metronome sounds, in seconds from the start of playback. Nil if it stays silent.
+    var click: ClosedRange<TimeInterval>?
+
+    /// - Parameter over: the stretch of the timeline to record over, when
+    ///   re-recording part of a track. Playback then starts a little earlier,
+    ///   so there is something to come in on.
+    static func make(position: TimeInterval, tempo: Double, metronome: Bool, countIn: Bool,
+                     over: ClosedRange<TimeInterval>?) -> RecordingPlan {
+        let bar = 4 * 60 / tempo
+        if let over {
+            let playFrom = max(0, over.lowerBound - max(2, bar))
+            let runUp = over.lowerBound - playFrom
+            return RecordingPlan(playFrom: playFrom, recordFrom: over.lowerBound, lead: 0.5,
+                                 length: over.upperBound - over.lowerBound,
+                                 click: metronome ? 0 ... .infinity : countIn ? 0 ... runUp : nil)
+        }
+        if countIn {
+            // One bar of clicks, then playback and the recording start together.
+            return RecordingPlan(playFrom: position, recordFrom: position, lead: 0.5 + bar, length: 0,
+                                 click: -bar ... (metronome ? .infinity : 0))
+        }
+        return RecordingPlan(playFrom: position, recordFrom: position, lead: 0.5, length: 0,
+                             click: metronome ? 0 ... .infinity : nil)
+    }
+}
+
 /// The app's state: the open session, its tracks, and the transport.
 ///
 /// Recording goes through the shared engine in recorder.h, the same one the
@@ -121,6 +157,26 @@ final class RecorderModel: ObservableObject {
     @Published var selectedUID: String?
     @Published var waitForSound: Bool { didSet { defaults.set(waitForSound, forKey: "waitForSound") } }
     @Published var bits: Int { didSet { defaults.set(bits, forKey: "bits") } }
+
+    /// The metronome: a click on every beat while playing and recording.
+    @Published var metronome: Bool {
+        didSet {
+            defaults.set(metronome, forKey: "metronome")
+            restartIfPlaying()
+        }
+    }
+    /// One bar of clicks before a recording begins.
+    @Published var countIn: Bool { didSet { defaults.set(countIn, forKey: "countIn") } }
+    /// Whether the ruler counts bars and beats, not minutes and seconds.
+    @Published var rulerInBars: Bool { didSet { defaults.set(rulerInBars, forKey: "rulerInBars") } }
+    /// How loud the click is. Tests turn it down to nothing.
+    var clickVolume: Float = 0.5
+
+    /// Whether playback keeps returning to the start of `loopRange`.
+    @Published private(set) var looping = false
+    @Published private(set) var loopRange: ClosedRange<TimeInterval>?
+    /// True from pressing record until the recording itself begins, during a count-in or a run-up.
+    @Published private(set) var gettingReady = false
 
     // Notes (MIDI)
     @Published private(set) var midiSources: [MIDIPortInfo] = []
@@ -189,6 +245,14 @@ final class RecorderModel: ObservableObject {
     private var overdubbing = false
     private var expectedFirstHost: UInt64 = 0
     private var offsetResolved = false
+    /// Where on the timeline the take's audio is meant to begin, and whether there is a wait before it does.
+    private var recordOrigin: TimeInterval = 0
+    private var hasRunUp = false
+
+    // The loop that the playback now running follows, and whether that
+    // playback carries on past the end of the audio.
+    private var transportLoop: ClosedRange<TimeInterval>?
+    private var openEnded = false
 
     // Notes arriving during the take, and the keys currently held down.
     private var captured: [RawMIDIEvent] = []
@@ -213,6 +277,9 @@ final class RecorderModel: ObservableObject {
 
     init() {
         waitForSound = defaults.bool(forKey: "waitForSound")
+        metronome = defaults.bool(forKey: "metronome")
+        countIn = defaults.bool(forKey: "countIn")
+        rulerInBars = defaults.bool(forKey: "rulerInBars")
         bits = defaults.integer(forKey: "bits") == 16 ? 16 : 24
         if let saved = defaults.string(forKey: "session") {
             folder = URL(fileURLWithPath: saved, isDirectory: true)
@@ -329,20 +396,99 @@ final class RecorderModel: ObservableObject {
 
     private func play() {
         guard phase == .idle, !tracks.isEmpty else { return }
-        if live.position >= endOfAudio - 0.01 { live.position = 0 }
+        let loop = activeLoop
+        // With the metronome on, playing from the end of the audio (or with
+        // no audio at all) just runs the click until stopped.
+        let pastEnd = live.position >= endOfAudio - 0.01
+        if let loop {
+            if live.position < loop.lowerBound || live.position >= loop.upperBound - 0.01 {
+                live.position = loop.lowerBound
+            }
+        } else if pastEnd, !metronome || endOfAudio > 0 {
+            live.position = 0
+        }
         notice = nil
 
         let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.1)
+        let click = metronome ? Click(tempo: tempo, origin: live.position, from: 0, until: .infinity,
+                                      loop: loop, volume: clickVolume) : nil
         do {
-            try playback.start(mix(), from: live.position, atHostTime: host)
+            try playback.start(mix(), from: live.position, atHostTime: host, loop: loop, click: click)
         } catch {
             notice = .warning("Couldn't start playback: \(error.localizedDescription)")
             return
         }
         transportHost = host
         transportOrigin = live.position
+        transportLoop = loop
+        openEnded = metronome && endOfAudio <= 0
         phase = .playing
         startTimer()
+    }
+
+    /// Starts playback again from where it is, after a setting it depends on has changed.
+    private func restartIfPlaying() {
+        guard phase == .playing else { return }
+        stopPlayback()
+        play()
+    }
+
+    // MARK: Loop and grid
+
+    /// The loop playback would follow now.
+    private var activeLoop: ClosedRange<TimeInterval>? {
+        guard looping, let range = loopRange, range.upperBound - range.lowerBound >= 0.05 else { return nil }
+        return range
+    }
+
+    /// Turns looping on or off. Turning it on takes the highlight as the
+    /// stretch to loop, or keeps the stretch set before, or loops everything.
+    func toggleLoop() {
+        if looping {
+            looping = false
+        } else {
+            if let selection {
+                loopRange = selection.start...selection.end
+            } else if loopRange == nil {
+                guard endOfAudio > 0 else {
+                    notice = .info("Highlight a stretch of the timeline, or drag along the ruler, to say what should loop.")
+                    return
+                }
+                loopRange = 0...endOfAudio
+            }
+            looping = true
+        }
+        scheduleSave()
+        restartIfPlaying()
+    }
+
+    /// Sets the stretch to loop from a drag along the ruler, and turns looping on.
+    func setLoop(from one: TimeInterval, to other: TimeInterval, free: Bool = false) {
+        let start = snapTime(min(one, other), free: free)
+        let end = snapTime(max(one, other), free: free)
+        guard end - start >= 0.05 else { return }
+        if loopRange != start...end { loopRange = start...end }
+        if !looping { looping = true }
+    }
+
+    /// Call when the drag that sets the loop ends.
+    func finishSettingLoop() {
+        scheduleSave()
+        restartIfPlaying()
+    }
+
+    func clearLoop() {
+        loopRange = nil
+        looping = false
+        scheduleSave()
+        restartIfPlaying()
+    }
+
+    /// Moves a time on the timeline to the nearest grid line. Left as it is
+    /// when the grid is off, or when `free` (the Command key).
+    func snapTime(_ time: TimeInterval, free: Bool = false) -> TimeInterval {
+        guard !free, let step = gridSeconds else { return max(0, time) }
+        return max(0, (time / step).rounded() * step)
     }
 
     func stopPlayback() {
@@ -390,8 +536,9 @@ final class RecorderModel: ObservableObject {
         case .idle:
             break
         case .playing:
-            let position = transportOrigin + secondsSince(transportHost)
-            if position >= endOfAudio {
+            let position = Transport.position(origin: transportOrigin, elapsed: secondsSince(transportHost),
+                                              loop: transportLoop)
+            if transportLoop == nil, !openEnded, position >= endOfAudio {
                 stopPlayback()
                 live.position = endOfAudio
             } else {
@@ -413,6 +560,27 @@ final class RecorderModel: ObservableObject {
         withAudioInputAccess { self.begin(uid) }
     }
 
+    /// Whether there is one track's worth of highlight to record over.
+    var canRecordOverHighlight: Bool {
+        (phase == .idle || phase == .playing) && selectedUID != nil && selection?.lanes.count == 1
+    }
+
+    /// Records over the highlighted stretch of a track: plays a little of
+    /// what comes before it, then replaces just that stretch with what is
+    /// played, and stops at its end.
+    func recordOverHighlight() {
+        guard phase == .idle || phase == .playing, let selection, selection.lanes.count == 1 else { return }
+        guard let uid = selectedUID else {
+            notice = .warning("Choose the synth's audio under Input first.")
+            return
+        }
+        if phase == .playing { stopPlayback() }
+        notice = nil
+        let lane = selection.lanes[0]
+        let range = selection.start...selection.end
+        withAudioInputAccess { self.begin(uid, over: (lane, range)) }
+    }
+
     /// Runs `work` once macOS allows audio input, asking the first time.
     /// macOS treats every audio input, a USB synth included, as a microphone.
     private func withAudioInputAccess(_ work: @escaping @MainActor () -> Void) {
@@ -430,7 +598,7 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    private func begin(_ uid: String) {
+    private func begin(_ uid: String, over punch: (lane: UUID, range: ClosedRange<TimeInterval>)? = nil) {
         guard recording == nil, phase == .idle else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -439,22 +607,36 @@ final class RecorderModel: ObservableObject {
             return
         }
 
-        checkpoint("Recording")
-        let position = live.position
+        checkpoint(punch == nil ? "Recording" : "Record over Highlight")
+        if let punch {
+            // Take out what is being replaced. The rest of the track plays on either side of it.
+            selection = RangeSelection(lanes: [punch.lane], start: punch.range.lowerBound, end: punch.range.upperBound)
+            let replaced = highlighted
+            selection = nil
+            for part in replaced { remove(part.track, from: part.start, to: part.end) }
+        }
+        let plan = RecordingPlan.make(position: live.position, tempo: tempo, metronome: metronome,
+                                      countIn: countIn, over: punch?.range)
+        let position = plan.recordFrom
         let url = uniqueURL(named: "fm1-\(timestamp()).wav")
 
         // Overdub: play the tracks already there, and tell the engine to keep
         // only what arrives once that playback can have been heard and
-        // answered. The new track then starts exactly at the playhead.
+        // answered. The new audio then starts exactly where it should. The
+        // same goes for the metronome, with or without other tracks.
         var startHost: UInt64 = 0
         overdubbing = false
         let others = mix()
-        if !others.isEmpty {
-            let playHost = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.5)
+        let click = plan.click.map {
+            Click(tempo: tempo, origin: plan.playFrom, from: $0.lowerBound, until: $0.upperBound,
+                  loop: nil, volume: clickVolume)
+        }
+        if !others.isEmpty || click != nil {
+            let playHost = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: plan.lead)
             do {
-                try playback.start(others, from: position, atHostTime: playHost)
+                try playback.start(others, from: plan.playFrom, atHostTime: playHost, click: click)
                 let latency = playback.outputLatency + (selectedDevice?.inputLatency ?? 0)
-                startHost = playHost + AVAudioTime.hostTime(forSeconds: latency)
+                startHost = playHost + AVAudioTime.hostTime(forSeconds: plan.recordFrom - plan.playFrom + latency)
                 transportHost = playHost
                 overdubbing = true
             } catch {
@@ -471,8 +653,8 @@ final class RecorderModel: ObservableObject {
                     device_uid: uidPointer,
                     path: pathPointer,
                     bits: Int32(bits),
-                    seconds: 0,
-                    wait_for_sound: waitForSound,
+                    seconds: plan.length,
+                    wait_for_sound: punch == nil && waitForSound,
                     threshold_db: -50,
                     start_host_time: startHost)
                 return fmr_start(&options, &error, errorSize)
@@ -484,10 +666,13 @@ final class RecorderModel: ObservableObject {
             return
         }
 
-        // The recording goes onto the row that was last clicked if that row
-        // is empty, and otherwise onto a new row.
+        // The recording goes onto the track being recorded over; or onto the
+        // row that was last clicked if that row is empty; or onto a new row.
         let track: Track
-        if let empty = tracks.first(where: { $0.lane == activeLane && $0.isPlaceholder }),
+        if let punch, let home = tracks.first(where: { $0.lane == punch.lane }) {
+            track = Track(lane: home.lane, url: url, name: home.name, offset: position, gain: home.gain,
+                          muted: home.muted, soloed: home.soloed, color: home.color)
+        } else if let empty = tracks.first(where: { $0.lane == activeLane && $0.isPlaceholder }),
            !tracks.contains(where: { $0.lane == empty.lane && !$0.isPlaceholder }) {
             track = Track(lane: empty.lane, url: url, name: empty.name, offset: position, gain: empty.gain,
                           muted: empty.muted, soloed: empty.soloed, color: empty.color)
@@ -505,8 +690,11 @@ final class RecorderModel: ObservableObject {
         heldNotes = [:]
         expectedFirstHost = startHost
         offsetResolved = false
-        transportOrigin = position
-        waiting = waitForSound
+        recordOrigin = plan.recordFrom
+        transportOrigin = plan.playFrom
+        hasRunUp = overdubbing && (punch != nil || countIn)
+        gettingReady = hasRunUp
+        waiting = punch == nil && waitForSound
         phase = .recording
         live.level = 0
         live.clipped = false
@@ -537,11 +725,13 @@ final class RecorderModel: ObservableObject {
             if !offsetResolved, status.first_host_time != 0 {
                 offsetResolved = true
                 if status.first_host_time > expectedFirstHost {
-                    track.offset = transportOrigin
+                    track.offset = recordOrigin
                         + AVAudioTime.seconds(forHostTime: status.first_host_time - expectedFirstHost)
                 }
             }
             live.position = transportOrigin + secondsSince(transportHost)
+            let ready = hasRunUp && mach_absolute_time() < expectedFirstHost
+            if ready != gettingReady { gettingReady = ready }
         } else {
             live.position = track.offset + status.seconds
         }
@@ -581,6 +771,7 @@ final class RecorderModel: ObservableObject {
         recordingTrack = nil
         phase = .idle
         waiting = false
+        gettingReady = false
         live.level = 0
         live.clipped = false
         track.isRecording = false
@@ -1966,6 +2157,8 @@ final class RecorderModel: ObservableObject {
         live.position = 0
         tempo = 120
         grid = .sixteenth
+        loopRange = nil
+        looping = false
         defer { refreshTimeline() }
         guard let data = try? Data(contentsOf: sessionFile) else { return }
         guard let session = try? JSONDecoder().decode(SessionFile.self, from: data) else {
@@ -1974,6 +2167,7 @@ final class RecorderModel: ObservableObject {
         }
         tempo = session.tempo ?? 120
         grid = session.grid ?? .sixteenth
+        if let start = session.loopStart, let end = session.loopEnd, end > start { loopRange = start...end }
 
         var missing = 0
         for record in session.tracks {
@@ -2038,6 +2232,8 @@ final class RecorderModel: ObservableObject {
         })
         session.tempo = tempo
         session.grid = grid
+        session.loopStart = loopRange?.lowerBound
+        session.loopEnd = loopRange?.upperBound
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let encoder = JSONEncoder()

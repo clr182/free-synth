@@ -152,6 +152,9 @@ struct SessionFile: Codable {
     // Optional so sessions saved before the grid existed still open.
     var tempo: Double?
     var grid: GridStep?
+    // The stretch that loop playback repeats, if one has been set.
+    var loopStart: Double?
+    var loopEnd: Double?
 }
 
 /// The spacing of the grid that notes snap to, as a fraction of a 4/4 bar.

@@ -11,6 +11,21 @@ struct FMRecorderApp: App {
         }
         .defaultSize(width: 1180, height: 660)
         .commands {
+            CommandMenu("Transport") {
+                Button(model.looping ? "Turn Loop Off" : "Turn Loop On") { model.toggleLoop() }
+                    .keyboardShortcut("l")
+                Button(model.metronome ? "Turn Metronome Off" : "Turn Metronome On") { model.metronome.toggle() }
+                    .keyboardShortcut("k")
+                Button(model.countIn ? "Turn Count-in Off" : "Turn Count-in On") { model.countIn.toggle() }
+                Divider()
+                Button("Record over Highlight") { model.recordOverHighlight() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(!model.canRecordOverHighlight)
+                Divider()
+                Button(model.rulerInBars ? "Ruler in Minutes and Seconds" : "Ruler in Bars and Beats") {
+                    model.rulerInBars.toggle()
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Session…", action: model.newSession)
                     .keyboardShortcut("n")

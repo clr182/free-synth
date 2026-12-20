@@ -411,6 +411,9 @@ private struct LaneRow: View {
             model.newTrackFromHighlight()
         })
         menu.addItem(ActionItem("Delete Highlighted Part", enabled: covered) { model.deleteHighlight() })
+        menu.addItem(ActionItem("Record over Highlight", enabled: onHighlight && model.canRecordOverHighlight) {
+            model.recordOverHighlight()
+        })
         menu.addItem(.separator())
         menu.addItem(ActionItem("New Track", enabled: true) { model.newTrack() })
         return menu
@@ -498,13 +501,17 @@ private struct LaneRow: View {
                     }
                 }
                 let seconds = Double(drag.translation.width) / pps
+                // Clips snap to the grid as notes do; holding Command places them freely.
+                let free = Modifiers.current().contains(.command)
                 switch action {
                 case .move(let track, let origin, let limits):
-                    track.offset = min(limits.upperBound, max(limits.lowerBound, origin + seconds))
+                    let offset = model.snapTime(origin + seconds, free: free)
+                    track.offset = min(limits.upperBound, max(limits.lowerBound, offset))
                 case .trim(let track, let origin, let atStart):
                     let end = origin.offset + origin.content.duration
-                    model.trim(track, from: origin, start: origin.offset + (atStart ? seconds : 0),
-                               end: end + (atStart ? 0 : seconds))
+                    model.trim(track, from: origin,
+                               start: atStart ? model.snapTime(origin.offset + seconds, free: free) : origin.offset,
+                               end: atStart ? end : model.snapTime(end + seconds, free: free))
                 case .box(let anchor):
                     model.selectBox(from: lane.id, to: row(atY: drag.location.y),
                                     start: Double(drag.startLocation.x) / pps, end: Double(drag.location.x) / pps,
@@ -1118,21 +1125,32 @@ private struct RollTile: View {
 // MARK: - Ruler and playhead
 
 private struct Ruler: View {
+    @EnvironmentObject private var model: RecorderModel
     let pps: Double
     let width: CGFloat
 
-    /// The smallest round interval whose labels still have room.
-    private var step: Double {
+    /// Counting time: the smallest round interval whose labels still have room.
+    private var timeStep: Double {
         let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
         return steps.first { $0 * pps >= 64 } ?? 600
     }
 
+    /// Counting bars: how many beats lie between labels. One beat, then one
+    /// bar, then bars in twos, fours and so on.
+    private var beatStep: Int {
+        let beat = 60 / model.tempo
+        return [1, 4, 8, 16, 32, 64, 128, 256].first { Double($0) * beat * pps >= 44 } ?? 512
+    }
+
     var body: some View {
-        let step = step
+        let bars = model.rulerInBars
+        let beats = beatStep
+        let time = timeStep
+        let step = bars ? Double(beats) * 60 / model.tempo : time
         let count = Int((Double(width) / (step * pps)).rounded(.up))
         LazyHStack(spacing: 0) {
             ForEach(0..<count, id: \.self) { index in
-                Text(label(Double(index) * step, step: step))
+                Text(bars ? BarCount.label(beat: index * beats, step: beats) : label(Double(index) * time, step: time))
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -1145,13 +1163,59 @@ private struct Ruler: View {
         }
         .frame(width: width, alignment: .leading)
         .clipped()
+        .overlay(alignment: .leading) {
+            // The stretch that loops: solid while looping is on, faint while it's off.
+            if let loop = model.loopRange {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(model.looping ? 0.4 : 0.15))
+                    .frame(width: max(2, CGFloat((loop.upperBound - loop.lowerBound) * pps)), height: Layout.rulerHeight)
+                    .offset(x: CGFloat(loop.lowerBound * pps))
+                    .allowsHitTesting(false)
+            }
+        }
+        .background(RightClickMenu(menu: menu(at:)))
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 5)
+                .onChanged { drag in
+                    model.setLoop(from: Double(drag.startLocation.x) / pps, to: Double(drag.location.x) / pps,
+                                  free: Modifiers.current().contains(.command))
+                }
+                .onEnded { _ in model.finishSettingLoop() }
+        )
+        .help("Click to move the playhead. Drag to set a stretch to loop. Right-click to count in bars and beats.")
         .accessibilityHidden(true)
+    }
+
+    private func menu(at point: CGPoint) -> NSMenu? {
+        guard model.phase == .idle || model.phase == .playing else { return nil }
+        let model = model
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ActionItem(model.looping ? "Turn Loop Off" : "Turn Loop On", enabled: true) { model.toggleLoop() })
+        menu.addItem(ActionItem("Clear Loop", enabled: model.loopRange != nil) { model.clearLoop() })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem(model.rulerInBars ? "Show Minutes and Seconds" : "Show Bars and Beats", enabled: true) {
+            model.rulerInBars.toggle()
+        })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("New Track", enabled: true) { model.newTrack() })
+        return menu
     }
 
     private func label(_ seconds: Double, step: Double) -> String {
         let minutes = Int(seconds) / 60
         let rest = seconds - Double(minutes * 60)
         return step < 1 ? String(format: "%d:%04.1f", minutes, rest) : String(format: "%d:%02d", minutes, Int(rest.rounded()))
+    }
+}
+
+/// How the ruler names beats when it counts in bars.
+enum BarCount {
+    /// "3" for the first beat of bar three, "3.2" for its second beat. Bars are in 4/4.
+    static func label(beat: Int, step: Int) -> String {
+        let bar = beat / 4 + 1
+        return step % 4 == 0 || beat % 4 == 0 ? "\(bar)" : "\(bar).\(beat % 4 + 1)"
     }
 }
 
