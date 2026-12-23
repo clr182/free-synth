@@ -299,6 +299,25 @@ final class RecorderModel: ObservableObject {
     }
     private var render: Render?
 
+    /// Split by Channel's new clips still waiting to be re-recorded, one
+    /// after another, and the rows to swap once they all have been.
+    private struct SplitJob {
+        let original: UUID
+        /// Parts not yet recorded. They join the session as each is recorded.
+        var queue: [Track]
+        let total: Int
+        /// The rows added so far, and how many parts have been recorded.
+        var added: [UUID] = []
+        var done = 0
+        let uid: String
+        let destination: MIDIEndpointRef
+        /// Whether any part has clipped so far.
+        var clipped = false
+    }
+    private var splitJob: SplitJob?
+    /// What the status line says while a split is re-recording its parts.
+    @Published private(set) var splitProgress: String?
+
     var selectedDevice: InputDevice? { devices.first { $0.uid == selectedUID } }
     var sessionName: String { folder.lastPathComponent }
     var endOfAudio: TimeInterval { tracks.map(\.end).max() ?? 0 }
@@ -2064,6 +2083,149 @@ final class RecorderModel: ObservableObject {
         save()
     }
 
+    // MARK: Splitting by channel
+
+    /// The MIDI channels a row's notes are on, lowest first, counted from 0.
+    func channels(inLane lane: UUID) -> [Int] {
+        Set(tracks.filter { $0.lane == lane && !$0.isPlaceholder }.flatMap { $0.notes.map(\.channel) }).sorted()
+    }
+
+    /// Whether a row's notes came from more than one part of the synth.
+    func canSplitByChannel(_ lane: UUID) -> Bool {
+        canEdit && !tracks.contains { $0.lane == lane && $0.isRecording } && channels(inLane: lane).count > 1
+    }
+
+    /// What a track made from one channel is called. Channel 10 carries the
+    /// drums in General MIDI, and on SLOOP.
+    static func channelName(_ channel: Int) -> String {
+        channel == 9 ? "Drums" : "Ch \(channel + 1)"
+    }
+
+    /// Re-records each channel of a row's notes through the synth on its
+    /// own, and puts each result on a new row below. A part's row appears
+    /// only once its audio is recorded, so every new row plays just that
+    /// part. Once every part is done, the original row is muted.
+    func splitByChannel(_ laneID: UUID) {
+        guard readyToEdit(), canSplitByChannel(laneID) else { return }
+        guard let uid = selectedUID else {
+            notice = .warning("Choose the synth's audio under Input first.")
+            return
+        }
+        guard let destination = midiDestination else {
+            notice = .warning("Choose the synth under “Notes from” first, so the notes have somewhere to go.")
+            return
+        }
+        // The synth plays these notes live, and a synth that is recording
+        // keeps them: SLOOP with REC armed records them into its pattern.
+        let alert = NSAlert()
+        alert.messageText = "Stop the synth's sequencer and recording first"
+        alert.informativeText = "Split by Channel plays each channel's notes into the synth and records what it plays. "
+            + "If the synth's own sequencer is playing, it ends up in every part. If the synth is recording or armed "
+            + "to record (on SLOOP, the REC light is on or blinking), it records these notes into its pattern."
+        alert.addButton(withTitle: "Split")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        notice = nil
+        withAudioInputAccess {
+            guard self.phase == .idle, let parts = self.channelParts(of: laneID) else { return }
+            self.checkpoint("Split by Channel")
+            self.splitJob = SplitJob(original: laneID, queue: parts, total: parts.count,
+                                     uid: uid, destination: destination)
+            self.nextSplitPart()
+        }
+    }
+
+    /// A clip per channel and per clip of the row, each holding only that
+    /// channel's notes. They aren't in the session until re-recorded.
+    private func channelParts(of laneID: UUID) -> [Track]? {
+        let clips = tracks.filter { $0.lane == laneID && !$0.isPlaceholder && !$0.isRecording }
+            .sorted { $0.offset < $1.offset }
+        let channels = Set(clips.flatMap { $0.notes.map(\.channel) }).sorted()
+        guard channels.count > 1, let first = clips.first else { return nil }
+
+        var parts: [Track] = []
+        for channel in channels {
+            let lane = UUID()
+            for clip in clips {
+                let notes = clip.notes.filter { $0.channel == channel }
+                guard !notes.isEmpty else { continue }  // nothing of this part in that clip
+                let part = Track(lane: lane, url: clip.url, name: "\(first.name) \(Self.channelName(channel))",
+                                 offset: clip.offset, gain: clip.gain, muted: true, soloed: false,
+                                 color: clip.color)
+                part.sourceStart = clip.sourceStart
+                part.isPart = clip.isPart
+                part.duration = clip.duration
+                part.notes = notes.map { note in
+                    var fresh = note
+                    fresh.id = UUID()
+                    return fresh
+                }
+                part.controls = clip.controls.filter { Int($0.status & 0x0F) == channel }
+                part.pan = clip.pan
+                part.fadeIn = clip.fadeIn
+                part.fadeOut = clip.fadeOut
+                part.onChange = { [weak self] in self?.trackChanged() }
+                parts.append(part)
+            }
+        }
+        return parts
+    }
+
+    /// Puts a part that has just been re-recorded into the session: with
+    /// the rest of its row if that is there already, otherwise on a new row
+    /// below the original and the parts before it.
+    private func addSplitPart(_ part: Track) {
+        guard var job = splitJob else { return }
+        if let index = tracks.lastIndex(where: { $0.lane == part.lane }) {
+            tracks.insert(part, at: index + 1)
+        } else {
+            let above = Set([job.original] + job.added)
+            let index = tracks.lastIndex { above.contains($0.lane) }.map { $0 + 1 } ?? tracks.count
+            tracks.insert(part, at: index)
+            job.added.append(part.lane)
+        }
+        job.done += 1
+        splitJob = job
+    }
+
+    /// Re-records the next part, or finishes the split when there are none left.
+    private func nextSplitPart() {
+        guard var job = splitJob else { return }
+        guard let next = job.queue.first else {
+            splitJob = nil
+            splitProgress = nil
+            let added = Set(job.added)
+            for track in tracks where track.lane == job.original { track.muted = true }
+            for track in tracks where added.contains(track.lane) { track.muted = false }
+            let done = "Split into \(job.added.count) tracks, each re-recorded on its own. The original mix is muted."
+            notice = job.clipped
+                ? .warning("\(done) Some parts clipped: turn the synth's volume down and re-record them.")
+                : .info(done)
+            return
+        }
+        job.queue.removeFirst()
+        splitJob = job
+        splitProgress = "Re-recording \(next.name), part \(job.total - job.queue.count) of \(job.total)… Space cancels"
+        beginRender(next, uid: job.uid, destination: job.destination, remember: false)
+        if phase != .rendering { stopSplit() }  // it couldn't start
+    }
+
+    /// Gives up on the rest of a split. The parts already recorded stay,
+    /// muted, and the original keeps playing.
+    private func stopSplit() {
+        guard let job = splitJob else { return }
+        splitJob = nil
+        splitProgress = nil
+        let summary = job.done == 0
+            ? "Split by Channel stopped before any part was recorded, so nothing was added."
+            : "Split by Channel stopped after \(job.done) of \(job.total) parts. Those are on new tracks, muted, and the original mix still plays."
+        if case .warning(let earlier)? = notice {
+            notice = .warning("\(earlier) \(summary)")
+        } else {
+            notice = .info(summary)
+        }
+    }
+
     // MARK: Undo
 
     private struct Step {
@@ -2231,7 +2393,9 @@ final class RecorderModel: ObservableObject {
         withAudioInputAccess { self.beginRender(track, uid: uid, destination: destination) }
     }
 
-    private func beginRender(_ track: Track, uid: String, destination: MIDIEndpointRef) {
+    /// - Parameter remember: false when the step to undo was already taken,
+    ///   as Split by Channel does for all of its parts at once.
+    private func beginRender(_ track: Track, uid: String, destination: MIDIEndpointRef, remember: Bool = true) {
         guard recording == nil, phase == .idle else { return }
 
         // Every note becomes an "on" and an "off"; pedal and bend messages go back where they were.
@@ -2250,10 +2414,12 @@ final class RecorderModel: ObservableObject {
         // Long enough for the last note to die away, and no shorter than
         // before, but stopping short of the next clip on the same row.
         var length = max(track.duration, (timed.last?.time ?? 0) + 2)
-        let next = tracks.filter { $0.lane == track.lane && $0 !== track && $0.offset >= track.end - 0.001 }
+        // A split's parts still waiting to be recorded will join the row too.
+        let next = (tracks + (splitJob?.queue ?? []))
+            .filter { $0.lane == track.lane && $0 !== track && $0.offset >= track.end - 0.001 }
             .map(\.offset).min()
         if let next { length = max(track.duration, min(length, next - track.offset)) }
-        checkpoint("Re-record")
+        if remember { checkpoint("Re-record") }
         let url = uniqueURL(named: "fm1-\(timestamp()).wav")
         let startHost = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.4)
 
@@ -2341,12 +2507,16 @@ final class RecorderModel: ObservableObject {
         live.position = track.offset
 
         // In every case but success, the track keeps the audio it had.
-        if cancelled || result.write_failed || result.seconds <= 0 || result.peak <= 0 {
+        // Below -60 dB is the input's own noise: the synth didn't play.
+        let silent = result.peak < 0.001
+        if cancelled || result.write_failed || result.seconds <= 0 || silent {
             try? FileManager.default.removeItem(at: render.url)
-            if cancelled { return }
-            notice = .warning(result.peak <= 0 && !result.write_failed && result.seconds > 0
-                ? "The synth made no sound when its notes were sent, so the track kept its original audio. Check that the synth is chosen under “Notes from” and its volume is up."
-                : "Re-recording failed, so the track kept its original audio.")
+            if !cancelled {
+                notice = .warning(silent && !result.write_failed && result.seconds > 0
+                    ? "The synth made no sound when its notes were sent, so the track kept its original audio. Check that the synth is chosen under “Notes from” and its volume is up."
+                    : "Re-recording failed, so the track kept its original audio.")
+            }
+            if splitJob != nil { stopSplit() }
             return
         }
 
@@ -2361,9 +2531,12 @@ final class RecorderModel: ObservableObject {
         if !isInUse(old) { try? FileManager.default.trashItem(at: old, resultingItemURL: nil) }
         if result.peak >= 1 {
             notice = .warning("The signal clipped. Turn the synth's volume down a little and re-record.")
+            splitJob?.clipped = true
         }
+        if splitJob != nil, !tracks.contains(where: { $0 === track }) { addSplitPart(track) }
         refreshTimeline()
         save()
+        if splitJob != nil { nextSplitPart() }
     }
 
     // MARK: Session
