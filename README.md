@@ -94,6 +94,7 @@ If the synth sends MIDI over USB, the app records the keys you play along with t
 - **Grid:** notes snap to the grid set by the tempo and the Grid menu (1/4 to 1/32, plus triplets). Hold Command while dragging to place a note freely.
 - **Quantize** moves the start of every note in the track to its nearest grid line.
 - **Re-record:** editing notes doesn't change the recorded audio. Re-record plays the edited notes into the synth and replaces the track's audio with what the synth plays. Space cancels and keeps the old audio.
+- **Split by Channel:** a synth playing several parts at once sends each on its own MIDI channel. On the FM-1 with the SLOOP firmware, set GLO → MIDI 2 → OUT to SEQ and the sequencer's parts come out on channels 1 to 3 and 10 (the drums). Right-click the track's name and choose Split by Channel. The app plays each channel's notes back into the synth on their own, one channel at a time, and records each onto a new track, so every new track holds just that part. The original is muted once they're all done; Space cancels, keeping the parts already recorded. Stop the synth's sequencer first, or it plays into every part, and don't press play until it's finished.
 
 The grid matches a take that was played to the metronome at the tempo you set. Clips snap to the grid as well when moved or trimmed; hold Command to place them freely, or set Grid to Off. Right-click the ruler to count in bars and beats.
 

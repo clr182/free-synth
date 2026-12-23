@@ -277,6 +277,8 @@ private struct TrackHeader: View {
             }
             Button("Duplicate Track") { model.duplicateLane(lane.id) }
                 .disabled(track.isRecording)
+            Button("Split by Channel") { model.splitByChannel(lane.id) }
+                .disabled(!model.canSplitByChannel(lane.id))
             Divider()
             Button("Move Up") { model.moveLane(lane.id, by: -1) }
                 .disabled(model.lanes.first?.id == lane.id)
@@ -883,6 +885,13 @@ private struct NotesHeader: View {
                     .controlSize(.small)
                     .disabled(model.phase == .recording || model.phase == .rendering)
                     .help("Play these notes into the synth and replace this track's audio with what it plays. The old audio goes to the Trash.")
+
+                    if model.channels(inLane: track.lane).count > 1 {
+                        Button("Split by Channel") { model.splitByChannel(track.lane) }
+                            .controlSize(.small)
+                            .disabled(!model.canSplitByChannel(track.lane))
+                            .help("Put each MIDI channel's notes on a track of its own, then re-record each one through the synth so it gets its own audio. The original mix is muted once they're all done.")
+                    }
 
                     Button("Quantize") { model.quantize(track) }
                         .controlSize(.small)

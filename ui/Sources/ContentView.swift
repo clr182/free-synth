@@ -145,7 +145,7 @@ private struct TransportBar: View {
         case .recording:
             return model.waiting ? "Waiting for sound…" : model.gettingReady ? "Get ready…" : "Recording"
         case .rendering:
-            return "Re-recording from notes… Space cancels"
+            return model.splitProgress ?? "Re-recording from notes… Space cancels"
         case .playing:
             return "Playing"
         case .idle:
